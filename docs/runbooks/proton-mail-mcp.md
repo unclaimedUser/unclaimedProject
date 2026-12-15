@@ -1,6 +1,6 @@
 # Proton Mail MCP runbook
 
-Operational guide for `apps/proton-mail-mcp` (VPS bootstrap, Bridge auth, Cloudflare Tunnel, Chatbox connection, and recovery).
+Operational guide for `apps/proton-mail-mcp` (v1.0 VPS bootstrap, Bridge auth, Cloudflare Tunnel, Chatbox connection, smoke testing, and recovery).
 
 ## 1. Provision VPS (owner, one-time)
 
@@ -74,7 +74,13 @@ sudo systemctl enable --now cloudflared
 
 > **DNS rule:** Never modify existing MX, SPF, DKIM, DMARC, or Proton verification TXT records.
 
-## 6. Connect Chatbox
+## 6. Smoke test & connect Chatbox
+
+Run the v1.0 smoke test against your public tunnel URL:
+
+```bash
+bash /home/proton/app/apps/proton-mail-mcp/deploy/smoke-test.sh https://mail-mcp.<your-domain> <MCP_AUTH_TOKEN>
+```
 
 Add an HTTP/Streamable-HTTP MCP server in Chatbox:
 - **URL:** `https://mail-mcp.<your-domain>/mcp`

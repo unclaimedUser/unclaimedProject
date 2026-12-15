@@ -3,6 +3,7 @@ import { TaskDB } from '../db.js';
 
 const SAMPLE = {
   email_uid: 'uid-001',
+  message_id: '<msg-001@example.com>',
   subject: 'Invoice Q4',
   sender: 'billing@example.com',
   prompt: 'Draft a polite reply acknowledging receipt.',
@@ -19,27 +20,32 @@ describe('TaskDB', () => {
     db.close();
   });
 
-  it('creates a task with status=open', () => {
+  it('creates a task with status=open and outcome=pending', () => {
     const task = db.createTask(SAMPLE);
     expect(task.id).toBeGreaterThan(0);
     expect(task.status).toBe('open');
+    expect(task.outcome).toBe('pending');
+    expect(task.message_id).toBe('<msg-001@example.com>');
     expect(task.proposal_text).toBeNull();
     expect(task.notes).toBeNull();
     expect(task.horizon).toBeNull();
   });
 
-  it('stores an optional horizon', () => {
-    const task = db.createTask({ ...SAMPLE, horizon: '2024-12-31' });
-    expect(task.horizon).toBe('2024-12-31');
+  it('stores an optional horizon and outcome', () => {
+    const task = db.createTask({ ...SAMPLE, horizon: '2026-12-31', outcome: 'proposal' });
+    expect(task.horizon).toBe('2026-12-31');
+    expect(task.outcome).toBe('proposal');
   });
 
   it('allows open → proposal_ready', () => {
     const task = db.createTask(SAMPLE);
     const updated = db.updateTask(task.id, {
       status: 'proposal_ready',
+      outcome: 'proposal',
       proposal_text: 'Thank you for your invoice.',
     });
     expect(updated.status).toBe('proposal_ready');
+    expect(updated.outcome).toBe('proposal');
     expect(updated.proposal_text).toBe('Thank you for your invoice.');
   });
 
@@ -58,10 +64,11 @@ describe('TaskDB', () => {
     expect(updated.status).toBe('resolved');
   });
 
-  it('allows open → resolved (skipping intermediate states)', () => {
+  it('allows open → resolved (done task without draft)', () => {
     const task = db.createTask(SAMPLE);
-    const updated = db.updateTask(task.id, { status: 'resolved' });
+    const updated = db.updateTask(task.id, { status: 'resolved', outcome: 'done', notes: 'Summarized.' });
     expect(updated.status).toBe('resolved');
+    expect(updated.outcome).toBe('done');
   });
 
   it('allows proposal_ready → resolved (skipping awaiting_send)', () => {
@@ -98,20 +105,15 @@ describe('TaskDB', () => {
     }
   });
 
-  it('filters tasks by status', () => {
+  it('filters tasks by status and excludeResolved flag', () => {
     const t1 = db.createTask(SAMPLE);
     const t2 = db.createTask({ ...SAMPLE, email_uid: 'uid-002', subject: 'Other' });
-    db.updateTask(t1.id, { status: 'proposal_ready' });
+    db.updateTask(t1.id, { status: 'resolved', outcome: 'done' });
 
-    const open = db.listTasks('open');
-    expect(open).toHaveLength(1);
-    expect(open[0].id).toBe(t2.id);
-
-    const proposed = db.listTasks('proposal_ready');
-    expect(proposed).toHaveLength(1);
-    expect(proposed[0].id).toBe(t1.id);
-
-    expect(db.listTasks()).toHaveLength(2);
+    expect(db.listTasks(undefined, false)).toHaveLength(1);
+    expect(db.listTasks(undefined, false)[0].id).toBe(t2.id);
+    expect(db.listTasks(undefined, true)).toHaveLength(2);
+    expect(db.listTasks('resolved')).toHaveLength(1);
   });
 
   it('throws when updating a non-existent task', () => {

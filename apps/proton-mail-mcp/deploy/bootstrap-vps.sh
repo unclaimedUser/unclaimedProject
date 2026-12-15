@@ -55,8 +55,9 @@ fi
 
 echo "==> [5/7] Build headless Proton Mail Bridge (nogui)"
 if ! command -v proton-bridge >/dev/null 2>&1; then
-  GO_VER="1.23.6"
-  if [ ! -x /usr/local/go/bin/go ]; then
+  # Proton Bridge go.mod requires Go >= 1.26.1 (with GOTOOLCHAIN=auto fallback if needed)
+  GO_VER="1.26.12"
+  if [ ! -x /usr/local/go/bin/go ] || ! /usr/local/go/bin/go version | grep -q "go1\.2[67]"; then
     curl -fsSL -o "/tmp/go${GO_VER}.linux-amd64.tar.gz" \
       "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz"
     rm -rf /usr/local/go
@@ -76,6 +77,7 @@ if ! command -v proton-bridge >/dev/null 2>&1; then
       git checkout "${LATEST_TAG}"
     fi
     make build-nogui
+    # `make build-nogui` outputs the daemon as `bridge` (and launcher as `proton-bridge`)
     install -m 0755 bridge /usr/local/bin/proton-bridge
   )
   rm -rf /tmp/proton-bridge

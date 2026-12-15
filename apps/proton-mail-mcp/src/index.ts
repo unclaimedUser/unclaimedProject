@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -10,14 +11,25 @@ const config = loadConfig();
 const imap = new ImapClient(config.imap);
 const db = new TaskDB(config.dbPath);
 
+/**
+ * Constant-time bearer check to avoid timing side-channels on the API token.
+ */
+export function isAuthorized(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const provided = Buffer.from(authHeader.slice(7), 'utf-8');
+  const expected = Buffer.from(expectedToken, 'utf-8');
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(provided, expected);
+}
+
 // Each HTTP request gets its own McpServer + transport instance (stateless pattern).
 // The shared imap/db objects are captured via closure.
 function buildServer(): McpServer {
-  const server = new McpServer({ name: 'proton-mail-mcp', version: '0.1.0' });
+  const server = new McpServer({ name: 'proton-mail', version: '0.1.0' });
 
   server.tool(
-    'list_inbox',
-    'List recent messages in the INBOX',
+    'mail_list_inbox',
+    'List recent messages in the Proton Mail INBOX',
     {
       limit: z.number().int().min(1).max(100).default(20).describe('Max messages to return'),
       unread_only: z.boolean().default(false).describe('Return only unread messages'),
@@ -33,8 +45,34 @@ function buildServer(): McpServer {
   );
 
   server.tool(
-    'get_thread',
-    'Fetch a message by IMAP UID',
+    'mail_search_inbox',
+    'Search INBOX messages by sender, subject, text, or unread status',
+    {
+      from: z.string().optional().describe('Sender substring or address'),
+      subject: z.string().optional().describe('Subject substring'),
+      text: z.string().optional().describe('Header or body text search'),
+      unread_only: z.boolean().default(false).describe('Match only unread messages'),
+      limit: z.number().int().min(1).max(50).default(20).describe('Max messages to return'),
+    },
+    async ({ from, subject, text, unread_only, limit }) => {
+      try {
+        const messages = await imap.searchInbox({
+          from,
+          subject,
+          text,
+          unreadOnly: unread_only,
+          limit,
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
+      } catch (err) {
+        return toError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'mail_get_message',
+    'Fetch and parse a message from INBOX by IMAP UID (returns decoded body + headers)',
     {
       uid: z.string().describe('IMAP UID of the message'),
     },
@@ -50,8 +88,8 @@ function buildServer(): McpServer {
   );
 
   server.tool(
-    'create_draft',
-    'Append a draft to the Drafts folder — never auto-sends',
+    'mail_create_draft',
+    'Append a reply or new draft to the Proton Drafts folder — never auto-sends',
     {
       to: z.string().email().describe('Recipient email address'),
       subject: z.string().min(1).describe('Message subject'),
@@ -63,8 +101,10 @@ function buildServer(): McpServer {
     },
     async ({ to, subject, body, in_reply_to }) => {
       try {
-        await imap.createDraft({ to, subject, body, inReplyTo: in_reply_to });
-        return { content: [{ type: 'text', text: 'Draft saved to Drafts folder.' }] };
+        const res = await imap.createDraft({ to, subject, body, inReplyTo: in_reply_to });
+        return {
+          content: [{ type: 'text', text: `Draft saved to ${res.draftsMailbox} folder.` }],
+        };
       } catch (err) {
         return toError(err);
       }
@@ -72,7 +112,7 @@ function buildServer(): McpServer {
   );
 
   server.tool(
-    'handoff_task',
+    'task_handoff',
     'Create a tracked task tied to an email',
     {
       email_uid: z.string().describe('IMAP UID of the source email'),
@@ -95,7 +135,7 @@ function buildServer(): McpServer {
   );
 
   server.tool(
-    'list_tasks',
+    'task_list',
     'List tracked tasks, optionally filtered by status',
     {
       status: z
@@ -114,7 +154,7 @@ function buildServer(): McpServer {
   );
 
   server.tool(
-    'update_task',
+    'task_update',
     'Update a task: advance its status or attach a proposal/notes',
     {
       id: z.number().int().positive().describe('Task ID'),
@@ -157,13 +197,17 @@ function toError(err: unknown) {
 const app = express();
 app.use(express.json());
 
+// Unauthenticated health endpoint for systemd / cloudflared checks (exposes no mail or secrets)
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', service: 'proton-mail-mcp' });
+});
+
 function requireAuth(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction
 ): void {
-  const auth = req.headers.authorization ?? '';
-  if (!auth.startsWith('Bearer ') || auth.slice(7) !== config.mcpAuthToken) {
+  if (!isAuthorized(req.headers.authorization, config.mcpAuthToken)) {
     res.status(401).json({ error: 'Unauthorized' });
     return;
   }
@@ -196,6 +240,16 @@ app.get('/mcp', async (req, res) => {
 });
 
 const { port } = config;
-app.listen(port, '127.0.0.1', () => {
+const httpServer = app.listen(port, '127.0.0.1', () => {
   console.log(`proton-mail-mcp listening on 127.0.0.1:${port}`);
 });
+
+function shutdown() {
+  httpServer.close(() => {
+    db.close();
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

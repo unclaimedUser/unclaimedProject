@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { loadConfig } from '../config.js';
+import { sanitizeHeader } from '../imap.js';
 
 const BASE_ENV = {
   IMAP_HOST: '127.0.0.1',
@@ -106,9 +107,24 @@ describe('loadConfig', () => {
     });
   });
 
+  it('rejects non-numeric or out-of-range ports', () => {
+    withEnv({ ...BASE_ENV, PORT: 'not-a-port' }, () => {
+      expect(() => loadConfig()).toThrow('Invalid PORT');
+    });
+    withEnv({ ...BASE_ENV, IMAP_PORT: '99999' }, () => {
+      expect(() => loadConfig()).toThrow('Invalid IMAP_PORT');
+    });
+  });
+
   it('error message names all missing vars', () => {
     withEnv({ IMAP_HOST: undefined, IMAP_USER: undefined, IMAP_PASS: undefined, MCP_AUTH_TOKEN: undefined }, () => {
       expect(() => loadConfig()).toThrow(/IMAP_HOST.*IMAP_USER.*IMAP_PASS.*MCP_AUTH_TOKEN/);
     });
+  });
+});
+
+describe('sanitizeHeader', () => {
+  it('strips CR/LF sequences to prevent header injection', () => {
+    expect(sanitizeHeader('Hello\r\nBcc: attacker@evil.com')).toBe('Hello Bcc: attacker@evil.com');
   });
 });

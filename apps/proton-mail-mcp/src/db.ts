@@ -29,6 +29,10 @@ export class TaskDB {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
+    // WAL mode prevents reader/writer lock contention if another process inspects the DB
+    if (dbPath !== ':memory:') {
+      this.db.pragma('journal_mode = WAL');
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS tasks (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +64,7 @@ export class TaskDB {
          VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`
       )
       .run(params.email_uid, params.subject, params.sender, params.prompt, params.horizon ?? null, now, now);
-    return this.getTask(result.lastInsertRowid as number)!;
+    return this.getTask(Number(result.lastInsertRowid))!;
   }
 
   getTask(id: number): Task | undefined {
@@ -70,10 +74,10 @@ export class TaskDB {
   listTasks(status?: TaskStatus): Task[] {
     if (status) {
       return this.db
-        .prepare('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC')
+        .prepare('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC, id DESC')
         .all(status) as Task[];
     }
-    return this.db.prepare('SELECT * FROM tasks ORDER BY created_at DESC').all() as Task[];
+    return this.db.prepare('SELECT * FROM tasks ORDER BY created_at DESC, id DESC').all() as Task[];
   }
 
   updateTask(

@@ -1,0 +1,96 @@
+# Proton Mail MCP runbook
+
+Operational guide for `apps/proton-mail-mcp` (VPS bootstrap, Bridge auth, Cloudflare Tunnel, Chatbox connection, and recovery).
+
+## 1. Provision VPS (owner, one-time)
+
+- **Provider:** Hetzner Cloud **CX22** (2 vCPU, 4 GB RAM, Ubuntu 24.04 LTS, EU location).
+- Add your SSH key so you can connect from iPhone (e.g. Termius).
+
+## 2. Bootstrap software (automated)
+
+Run as `root` on the fresh Ubuntu 24.04 server:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/unclaimedUser/unclaimedProject/main/apps/proton-mail-mcp/deploy/bootstrap-vps.sh | sudo bash
+```
+
+This installs Node.js 22, `cloudflared`, `pass`/GPG, headless `proton-bridge` (`make build-nogui`), builds `apps/proton-mail-mcp`, generates `/home/proton/app/apps/proton-mail-mcp/.env` with a fresh `MCP_AUTH_TOKEN`, and installs the `systemd` units.
+
+## 3. Authenticate Proton Mail Bridge (owner, one-time)
+
+```bash
+sudo -u proton proton-bridge --cli
+```
+
+Inside the Bridge prompt:
+
+1. `login` → enter Proton address, password, and 2FA code.
+2. `info` → copy the **IMAP username** and **Bridge-generated password** (not your Proton login password).
+3. `exit`
+
+Wait a few minutes for initial mailbox sync if your mailbox is large.
+
+## 4. Configure `.env` and start services
+
+Edit `/home/proton/app/apps/proton-mail-mcp/.env`:
+- Set `IMAP_USER` and `IMAP_PASS` from `info`.
+- Copy `MCP_AUTH_TOKEN` (you'll paste this into Chatbox).
+
+Start and verify:
+
+```bash
+sudo systemctl start proton-bridge proton-mail-mcp
+sudo systemctl status proton-bridge proton-mail-mcp
+curl -s http://127.0.0.1:3000/health
+```
+
+## 5. Expose via Cloudflare Tunnel
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create proton-mail-mcp
+cloudflared tunnel route dns proton-mail-mcp mail-mcp.<your-domain>
+```
+
+Create `/etc/cloudflared/config.yml`:
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /root/.cloudflared/<tunnel-id>.json
+
+ingress:
+  - hostname: mail-mcp.<your-domain>
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+```
+
+Enable the tunnel service:
+
+```bash
+sudo cloudflared service install
+sudo systemctl enable --now cloudflared
+```
+
+> **DNS rule:** Never modify existing MX, SPF, DKIM, DMARC, or Proton verification TXT records.
+
+## 6. Connect Chatbox
+
+Add an HTTP/Streamable-HTTP MCP server in Chatbox:
+- **URL:** `https://mail-mcp.<your-domain>/mcp`
+- **Header:** `Authorization: Bearer <MCP_AUTH_TOKEN>`
+
+## 7. Updating & troubleshooting
+
+Update MCP server from `main`:
+
+```bash
+sudo -u proton git -C /home/proton/app pull --ff-only
+sudo -u proton bash -lc 'cd /home/proton/app/apps/proton-mail-mcp && npm install && npm run build'
+sudo systemctl restart proton-mail-mcp
+```
+
+Logs:
+- Bridge: `/var/log/proton-bridge/activity.log` and `error.log`
+- MCP server: `sudo journalctl -u proton-mail-mcp -f`
+- Tunnel: `sudo journalctl -u cloudflared -f`

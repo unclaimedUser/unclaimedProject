@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isAuthorized } from '../index.js';
+import { isAuthorized } from '../auth.js';
 
 describe('isAuthorized', () => {
   it('accepts an exact Bearer token match', () => {

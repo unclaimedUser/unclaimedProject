@@ -6,21 +6,11 @@ import { z } from 'zod';
 import { loadConfig } from './config.js';
 import { ImapClient } from './imap.js';
 import { TaskDB, type TaskStatus } from './db.js';
+import { isAuthorized } from './auth.js';
 
 const config = loadConfig();
 const imap = new ImapClient(config.imap);
 const db = new TaskDB(config.dbPath);
-
-/**
- * Constant-time bearer check to avoid timing side-channels on the API token.
- */
-export function isAuthorized(authHeader: string | undefined, expectedToken: string): boolean {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const provided = Buffer.from(authHeader.slice(7), 'utf-8');
-  const expected = Buffer.from(expectedToken, 'utf-8');
-  if (provided.length !== expected.length) return false;
-  return timingSafeEqual(provided, expected);
-}
 
 // Each HTTP request gets its own McpServer + transport instance (stateless pattern).
 // The shared imap/db objects are captured via closure.

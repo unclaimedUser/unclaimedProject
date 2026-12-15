@@ -1,11 +1,10 @@
-import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { loadConfig } from './config.js';
-import { ImapClient } from './imap.js';
-import { TaskDB, type TaskStatus } from './db.js';
+import { ensureReplySubject, ImapClient } from './imap.js';
+import { TaskDB, type TaskOutcome, type TaskStatus } from './db.js';
 import { isAuthorized } from './auth.js';
 
 const config = loadConfig();
@@ -15,18 +14,33 @@ const db = new TaskDB(config.dbPath);
 // Each HTTP request gets its own McpServer + transport instance (stateless pattern).
 // The shared imap/db objects are captured via closure.
 function buildServer(): McpServer {
-  const server = new McpServer({ name: 'proton-mail', version: '0.1.0' });
+  const server = new McpServer({ name: 'proton-mail', version: '1.0.0' });
+
+  server.tool(
+    'mail_list_mailboxes',
+    'List available Proton Mail IMAP folders and labels',
+    {},
+    async () => {
+      try {
+        const boxes = await imap.listMailboxes();
+        return { content: [{ type: 'text', text: JSON.stringify(boxes, null, 2) }] };
+      } catch (err) {
+        return toError(err);
+      }
+    }
+  );
 
   server.tool(
     'mail_list_inbox',
-    'List recent messages in the Proton Mail INBOX',
+    'List recent messages in a Proton Mail folder (defaults to INBOX)',
     {
       limit: z.number().int().min(1).max(100).default(20).describe('Max messages to return'),
       unread_only: z.boolean().default(false).describe('Return only unread messages'),
+      mailbox: z.string().default('INBOX').describe('IMAP folder path (default INBOX)'),
     },
-    async ({ limit, unread_only }) => {
+    async ({ limit, unread_only, mailbox }) => {
       try {
-        const messages = await imap.listInbox(limit, unread_only);
+        const messages = await imap.listInbox(limit, unread_only, mailbox);
         return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
       } catch (err) {
         return toError(err);
@@ -36,15 +50,16 @@ function buildServer(): McpServer {
 
   server.tool(
     'mail_search_inbox',
-    'Search INBOX messages by sender, subject, text, or unread status',
+    'Search messages in a mailbox (default INBOX) by sender, subject, text, or unread status',
     {
       from: z.string().optional().describe('Sender substring or address'),
       subject: z.string().optional().describe('Subject substring'),
       text: z.string().optional().describe('Header or body text search'),
       unread_only: z.boolean().default(false).describe('Match only unread messages'),
       limit: z.number().int().min(1).max(50).default(20).describe('Max messages to return'),
+      mailbox: z.string().default('INBOX').describe('IMAP folder path (default INBOX)'),
     },
-    async ({ from, subject, text, unread_only, limit }) => {
+    async ({ from, subject, text, unread_only, limit, mailbox }) => {
       try {
         const messages = await imap.searchInbox({
           from,
@@ -52,6 +67,7 @@ function buildServer(): McpServer {
           text,
           unreadOnly: unread_only,
           limit,
+          mailbox,
         });
         return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
       } catch (err) {
@@ -62,15 +78,36 @@ function buildServer(): McpServer {
 
   server.tool(
     'mail_get_message',
-    'Fetch and parse a message from INBOX by IMAP UID (returns decoded body + headers)',
+    'Fetch and parse a message by IMAP UID (returns decoded body, Reply-To, Message-ID, References)',
     {
       uid: z.string().describe('IMAP UID of the message'),
+      mailbox: z.string().default('INBOX').describe('IMAP folder path (default INBOX)'),
     },
-    async ({ uid }) => {
+    async ({ uid, mailbox }) => {
       try {
-        const msg = await imap.getMessage(uid);
-        if (!msg) return toError(new Error(`Message UID ${uid} not found`));
+        const msg = await imap.getMessage(uid, mailbox);
+        if (!msg) return toError(new Error(`Message UID ${uid} in ${mailbox} not found`));
         return { content: [{ type: 'text', text: JSON.stringify(msg, null, 2) }] };
+      } catch (err) {
+        return toError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'mail_get_thread',
+    'Fetch the full email thread (INBOX + Sent) for an IMAP UID in chronological order',
+    {
+      uid: z.string().describe('IMAP UID of any message in the thread'),
+      mailbox: z.string().default('INBOX').describe('IMAP folder path of the seed UID'),
+    },
+    async ({ uid, mailbox }) => {
+      try {
+        const messages = await imap.getThread(uid, mailbox);
+        if (messages.length === 0) {
+          return toError(new Error(`Message UID ${uid} in ${mailbox} not found`));
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
       } catch (err) {
         return toError(err);
       }
@@ -88,10 +125,20 @@ function buildServer(): McpServer {
         .string()
         .optional()
         .describe('Message-ID of the email being replied to (e.g. <abc@protonmail.com>)'),
+      references: z
+        .array(z.string())
+        .optional()
+        .describe('Optional References header chain from the source email'),
     },
-    async ({ to, subject, body, in_reply_to }) => {
+    async ({ to, subject, body, in_reply_to, references }) => {
       try {
-        const res = await imap.createDraft({ to, subject, body, inReplyTo: in_reply_to });
+        const res = await imap.createDraft({
+          to,
+          subject,
+          body,
+          inReplyTo: in_reply_to,
+          references,
+        });
         return {
           content: [{ type: 'text', text: `Draft saved to ${res.draftsMailbox} folder.` }],
         };
@@ -103,20 +150,21 @@ function buildServer(): McpServer {
 
   server.tool(
     'task_handoff',
-    'Create a tracked task tied to an email',
+    'Create a tracked task tied to an email with a prompt and optional time horizon',
     {
       email_uid: z.string().describe('IMAP UID of the source email'),
+      message_id: z.string().optional().describe('RFC 2822 Message-ID of the source email'),
       subject: z.string().describe('Task subject'),
       sender: z.string().describe('Email address of the original sender'),
-      prompt: z.string().describe('Instruction for the agent handling this task'),
+      prompt: z.string().describe('Instruction for handling this email task'),
       horizon: z
         .string()
         .optional()
-        .describe('Deadline or due-date (ISO 8601 or natural language)'),
+        .describe('Deadline or time horizon (e.g. today, 2026-12-20, this-week)'),
     },
-    async ({ email_uid, subject, sender, prompt, horizon }) => {
+    async ({ email_uid, message_id, subject, sender, prompt, horizon }) => {
       try {
-        const task = db.createTask({ email_uid, subject, sender, prompt, horizon });
+        const task = db.createTask({ email_uid, message_id, subject, sender, prompt, horizon });
         return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }] };
       } catch (err) {
         return toError(err);
@@ -126,16 +174,20 @@ function buildServer(): McpServer {
 
   server.tool(
     'task_list',
-    'List tracked tasks, optionally filtered by status',
+    'List tracked tasks (defaults to active/non-resolved unless status or include_resolved is set)',
     {
       status: z
         .enum(['open', 'proposal_ready', 'awaiting_send', 'resolved'])
         .optional()
-        .describe('Filter by task status; omit to return all'),
+        .describe('Filter by exact task status'),
+      include_resolved: z
+        .boolean()
+        .default(false)
+        .describe('When status is omitted, include resolved tasks too (default false)'),
     },
-    async ({ status }) => {
+    async ({ status, include_resolved }) => {
       try {
-        const tasks = db.listTasks(status as TaskStatus | undefined);
+        const tasks = db.listTasks(status as TaskStatus | undefined, include_resolved);
         return { content: [{ type: 'text', text: JSON.stringify(tasks, null, 2) }] };
       } catch (err) {
         return toError(err);
@@ -145,24 +197,98 @@ function buildServer(): McpServer {
 
   server.tool(
     'task_update',
-    'Update a task: advance its status or attach a proposal/notes',
+    'Update a task: advance status, set outcome (done/proposal), or attach proposal/notes',
     {
       id: z.number().int().positive().describe('Task ID'),
       status: z
         .enum(['open', 'proposal_ready', 'awaiting_send', 'resolved'])
         .optional()
         .describe('New status (must follow allowed state-machine transitions)'),
+      outcome: z
+        .enum(['pending', 'done', 'proposal'])
+        .optional()
+        .describe('Task resolution shape: done (no reply needed) or proposal (reply draft)'),
       proposal_text: z.string().optional().describe('Draft reply text to propose for review'),
-      notes: z.string().optional().describe('Free-form notes'),
+      notes: z.string().optional().describe('Summary, findings, or follow-up notes'),
     },
-    async ({ id, status, proposal_text, notes }) => {
+    async ({ id, status, outcome, proposal_text, notes }) => {
       try {
         const task = db.updateTask(id, {
           status: status as TaskStatus | undefined,
+          outcome: outcome as TaskOutcome | undefined,
           proposal_text,
           notes,
         });
         return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }] };
+      } catch (err) {
+        return toError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'task_stage_proposal',
+    'Sign off on a task proposal: saves the reply to Proton Drafts and marks task awaiting_send',
+    {
+      id: z.number().int().positive().describe('Task ID'),
+      to: z.string().email().optional().describe('Override recipient (defaults to task.sender)'),
+      subject: z.string().optional().describe('Override subject (defaults to Re: <task.subject>)'),
+      body: z.string().optional().describe('Override reply body (defaults to task.proposal_text)'),
+      in_reply_to: z.string().optional().describe('Override Message-ID (defaults to task.message_id)'),
+      references: z.array(z.string()).optional().describe('Optional References header chain'),
+    },
+    async ({ id, to, subject, body, in_reply_to, references }) => {
+      try {
+        const existing = db.getTask(id);
+        if (!existing) return toError(new Error(`Task ${id} not found`));
+
+        const draftBody = body ?? existing.proposal_text;
+        if (!draftBody) {
+          return toError(new Error(`Task ${id} has no proposal_text and no body was provided`));
+        }
+
+        const recipient = to ?? existing.sender;
+        const draftSubject = subject ? subject : ensureReplySubject(existing.subject);
+        const replyToId = in_reply_to ?? existing.message_id ?? undefined;
+
+        const res = await imap.createDraft({
+          to: recipient,
+          subject: draftSubject,
+          body: draftBody,
+          inReplyTo: replyToId,
+          references,
+        });
+
+        // Advance through proposal_ready if the task was still open
+        if (existing.status === 'open') {
+          db.updateTask(id, {
+            status: 'proposal_ready',
+            outcome: 'proposal',
+            proposal_text: draftBody,
+          });
+        }
+        const updated = db.updateTask(id, {
+          status: 'awaiting_send',
+          outcome: 'proposal',
+          proposal_text: draftBody,
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  staged_to: res.draftsMailbox,
+                  task: updated,
+                  next_step: 'Review and hit Send in Proton Mail, then mark task resolved.',
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
       } catch (err) {
         return toError(err);
       }
@@ -187,9 +313,9 @@ function toError(err: unknown) {
 const app = express();
 app.use(express.json());
 
-// Unauthenticated health endpoint for systemd / cloudflared checks (exposes no mail or secrets)
+// Unauthenticated liveness probe (exposes no mail or secrets)
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'proton-mail-mcp' });
+  res.json({ status: 'ok', service: 'proton-mail-mcp', version: '1.0.0' });
 });
 
 function requireAuth(
@@ -205,6 +331,20 @@ function requireAuth(
 }
 
 app.use('/mcp', requireAuth);
+
+// Authenticated deep readiness probe verifying Bridge IMAP connectivity
+app.get('/ready', requireAuth, async (_req, res) => {
+  try {
+    const result = await imap.ping();
+    res.json({ status: 'ready', imap: 'connected', mailboxes: result.mailboxes.length });
+  } catch (err) {
+    res.status(503).json({
+      status: 'degraded',
+      imap: 'unreachable',
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
 
 app.post('/mcp', async (req, res) => {
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -231,7 +371,7 @@ app.get('/mcp', async (req, res) => {
 
 const { port } = config;
 const httpServer = app.listen(port, '127.0.0.1', () => {
-  console.log(`proton-mail-mcp listening on 127.0.0.1:${port}`);
+  console.log(`proton-mail-mcp v1.0.0 listening on 127.0.0.1:${port}`);
 });
 
 function shutdown() {

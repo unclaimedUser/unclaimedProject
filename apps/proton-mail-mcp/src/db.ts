@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 
 export type TaskStatus = 'open' | 'proposal_ready' | 'awaiting_send' | 'resolved';
+export type TaskOutcome = 'pending' | 'done' | 'proposal';
 
 // State machine: maps each status to the statuses it may transition to
 export const VALID_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
@@ -13,11 +14,13 @@ export const VALID_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
 export interface Task {
   id: number;
   email_uid: string;
+  message_id: string | null;
   subject: string;
   sender: string;
   prompt: string;
   horizon: string | null;
   status: TaskStatus;
+  outcome: TaskOutcome;
   proposal_text: string | null;
   notes: string | null;
   created_at: string;
@@ -37,33 +40,62 @@ export class TaskDB {
       CREATE TABLE IF NOT EXISTS tasks (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         email_uid     TEXT    NOT NULL,
+        message_id    TEXT,
         subject       TEXT    NOT NULL,
         sender        TEXT    NOT NULL,
         prompt        TEXT    NOT NULL,
         horizon       TEXT,
         status        TEXT    NOT NULL DEFAULT 'open',
+        outcome       TEXT    NOT NULL DEFAULT 'pending',
         proposal_text TEXT,
         notes         TEXT,
         created_at    TEXT    NOT NULL,
         updated_at    TEXT    NOT NULL
       )
     `);
+    this.ensureMigrations();
+  }
+
+  /**
+   * Idempotent schema migrations so v0.1 databases on the VPS upgrade cleanly in place.
+   */
+  private ensureMigrations(): void {
+    const cols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('message_id')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN message_id TEXT');
+    }
+    if (!names.has('outcome')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN outcome TEXT NOT NULL DEFAULT 'pending'");
+    }
   }
 
   createTask(params: {
     email_uid: string;
+    message_id?: string;
     subject: string;
     sender: string;
     prompt: string;
     horizon?: string;
+    outcome?: TaskOutcome;
   }): Task {
     const now = new Date().toISOString();
     const result = this.db
       .prepare(
-        `INSERT INTO tasks (email_uid, subject, sender, prompt, horizon, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`
+        `INSERT INTO tasks (email_uid, message_id, subject, sender, prompt, horizon, status, outcome, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`
       )
-      .run(params.email_uid, params.subject, params.sender, params.prompt, params.horizon ?? null, now, now);
+      .run(
+        params.email_uid,
+        params.message_id ?? null,
+        params.subject,
+        params.sender,
+        params.prompt,
+        params.horizon ?? null,
+        params.outcome ?? 'pending',
+        now,
+        now
+      );
     return this.getTask(Number(result.lastInsertRowid))!;
   }
 
@@ -71,18 +103,23 @@ export class TaskDB {
     return this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Task | undefined;
   }
 
-  listTasks(status?: TaskStatus): Task[] {
+  listTasks(status?: TaskStatus, includeResolved = true): Task[] {
     if (status) {
       return this.db
         .prepare('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC, id DESC')
         .all(status) as Task[];
+    }
+    if (!includeResolved) {
+      return this.db
+        .prepare("SELECT * FROM tasks WHERE status != 'resolved' ORDER BY created_at DESC, id DESC")
+        .all() as Task[];
     }
     return this.db.prepare('SELECT * FROM tasks ORDER BY created_at DESC, id DESC').all() as Task[];
   }
 
   updateTask(
     id: number,
-    updates: { status?: TaskStatus; proposal_text?: string; notes?: string }
+    updates: { status?: TaskStatus; outcome?: TaskOutcome; proposal_text?: string; notes?: string }
   ): Task {
     const task = this.getTask(id);
     if (!task) throw new Error(`Task ${id} not found`);
@@ -102,6 +139,10 @@ export class TaskDB {
     if (updates.status !== undefined) {
       setParts.push('status = ?');
       values.push(updates.status);
+    }
+    if (updates.outcome !== undefined) {
+      setParts.push('outcome = ?');
+      values.push(updates.outcome);
     }
     if (updates.proposal_text !== undefined) {
       setParts.push('proposal_text = ?');

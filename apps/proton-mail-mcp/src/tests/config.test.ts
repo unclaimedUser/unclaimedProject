@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { loadConfig } from '../config.js';
-import { buildReferences, ensureReplySubject, sanitizeHeader } from '../imap.js';
+import { buildReferences, ensureReplySubject, extractEmailAddress, sanitizeHeader } from '../imap.js';
 
 const BASE_ENV = {
   IMAP_HOST: '127.0.0.1',
@@ -126,6 +126,11 @@ describe('loadConfig', () => {
 describe('email header helpers', () => {
   it('strips CR/LF sequences to prevent header injection', () => {
     expect(sanitizeHeader('Hello\r\nBcc: attacker@evil.com')).toBe('Hello Bcc: attacker@evil.com');
+  });
+
+  it('extracts bare email address from display-name format', () => {
+    expect(extractEmailAddress('Alice Example <alice@example.com>')).toBe('alice@example.com');
+    expect(extractEmailAddress('alice@example.com')).toBe('alice@example.com');
   });
 
   it('builds deduplicated References chains', () => {

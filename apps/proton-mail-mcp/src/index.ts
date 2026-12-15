@@ -1,9 +1,16 @@
+/**
+ * HTTP + Streamable MCP entrypoint for proton-mail-mcp.
+ *
+ * Exposes 10 MCP tools (`mail_*` and `task_*`) over Express + StreamableHTTPServerTransport
+ * bound strictly to `127.0.0.1` behind Cloudflare Tunnel (`cloudflared`) and Bearer auth.
+ */
+
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { loadConfig } from './config.js';
-import { ensureReplySubject, ImapClient } from './imap.js';
+import { ensureReplySubject, extractEmailAddress, ImapClient } from './imap.js';
 import { TaskDB, type TaskOutcome, type TaskStatus } from './db.js';
 import { isAuthorized } from './auth.js';
 
@@ -11,8 +18,11 @@ const config = loadConfig();
 const imap = new ImapClient(config.imap);
 const db = new TaskDB(config.dbPath);
 
-// Each HTTP request gets its own McpServer + transport instance (stateless pattern).
-// The shared imap/db objects are captured via closure.
+/**
+ * Build a fresh stateless McpServer instance per HTTP request.
+ * The shared `imap` and `db` singletons are captured via closure so there is no
+ * session-stickiness requirement across Cloudflare Tunnel reconnects.
+ */
 function buildServer(): McpServer {
   const server = new McpServer({ name: 'proton-mail', version: '1.0.0' });
 
@@ -23,7 +33,7 @@ function buildServer(): McpServer {
     async () => {
       try {
         const boxes = await imap.listMailboxes();
-        return { content: [{ type: 'text', text: JSON.stringify(boxes, null, 2) }] };
+        return toJson(boxes);
       } catch (err) {
         return toError(err);
       }
@@ -41,7 +51,7 @@ function buildServer(): McpServer {
     async ({ limit, unread_only, mailbox }) => {
       try {
         const messages = await imap.listInbox(limit, unread_only, mailbox);
-        return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
+        return toJson(messages);
       } catch (err) {
         return toError(err);
       }
@@ -69,7 +79,7 @@ function buildServer(): McpServer {
           limit,
           mailbox,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
+        return toJson(messages);
       } catch (err) {
         return toError(err);
       }
@@ -87,7 +97,7 @@ function buildServer(): McpServer {
       try {
         const msg = await imap.getMessage(uid, mailbox);
         if (!msg) return toError(new Error(`Message UID ${uid} in ${mailbox} not found`));
-        return { content: [{ type: 'text', text: JSON.stringify(msg, null, 2) }] };
+        return toJson(msg);
       } catch (err) {
         return toError(err);
       }
@@ -107,7 +117,7 @@ function buildServer(): McpServer {
         if (messages.length === 0) {
           return toError(new Error(`Message UID ${uid} in ${mailbox} not found`));
         }
-        return { content: [{ type: 'text', text: JSON.stringify(messages, null, 2) }] };
+        return toJson(messages);
       } catch (err) {
         return toError(err);
       }
@@ -155,7 +165,7 @@ function buildServer(): McpServer {
       email_uid: z.string().describe('IMAP UID of the source email'),
       message_id: z.string().optional().describe('RFC 2822 Message-ID of the source email'),
       subject: z.string().describe('Task subject'),
-      sender: z.string().describe('Email address of the original sender'),
+      sender: z.string().describe('Email address (or display name + address) of the sender'),
       prompt: z.string().describe('Instruction for handling this email task'),
       horizon: z
         .string()
@@ -165,7 +175,7 @@ function buildServer(): McpServer {
     async ({ email_uid, message_id, subject, sender, prompt, horizon }) => {
       try {
         const task = db.createTask({ email_uid, message_id, subject, sender, prompt, horizon });
-        return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }] };
+        return toJson(task);
       } catch (err) {
         return toError(err);
       }
@@ -188,7 +198,7 @@ function buildServer(): McpServer {
     async ({ status, include_resolved }) => {
       try {
         const tasks = db.listTasks(status as TaskStatus | undefined, include_resolved);
-        return { content: [{ type: 'text', text: JSON.stringify(tasks, null, 2) }] };
+        return toJson(tasks);
       } catch (err) {
         return toError(err);
       }
@@ -219,7 +229,7 @@ function buildServer(): McpServer {
           proposal_text,
           notes,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }] };
+        return toJson(task);
       } catch (err) {
         return toError(err);
       }
@@ -247,7 +257,8 @@ function buildServer(): McpServer {
           return toError(new Error(`Task ${id} has no proposal_text and no body was provided`));
         }
 
-        const recipient = to ?? existing.sender;
+        // Normalize `task.sender` so values stored as `"Name <addr@dom>"` produce a valid `To:` header.
+        const recipient = to ?? extractEmailAddress(existing.sender);
         const draftSubject = subject ? subject : ensureReplySubject(existing.subject);
         const replyToId = in_reply_to ?? existing.message_id ?? undefined;
 
@@ -259,7 +270,8 @@ function buildServer(): McpServer {
           references,
         });
 
-        // Advance through proposal_ready if the task was still open
+        // Advance through `proposal_ready` first if the task was still `open`,
+        // respecting the strict state machine without requiring two manual calls.
         if (existing.status === 'open') {
           db.updateTask(id, {
             status: 'proposal_ready',
@@ -273,22 +285,11 @@ function buildServer(): McpServer {
           proposal_text: draftBody,
         });
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(
-                {
-                  staged_to: res.draftsMailbox,
-                  task: updated,
-                  next_step: 'Review and hit Send in Proton Mail, then mark task resolved.',
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        return toJson({
+          staged_to: res.draftsMailbox,
+          task: updated,
+          next_step: 'Review and hit Send in Proton Mail, then mark task resolved.',
+        });
       } catch (err) {
         return toError(err);
       }
@@ -296,6 +297,12 @@ function buildServer(): McpServer {
   );
 
   return server;
+}
+
+function toJson(data: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+  };
 }
 
 function toError(err: unknown) {
@@ -311,9 +318,10 @@ function toError(err: unknown) {
 }
 
 const app = express();
-app.use(express.json());
+// Cap JSON payload size for MCP tool calls; prevents memory pressure on a small CX22 VPS.
+app.use(express.json({ limit: '1mb' }));
 
-// Unauthenticated liveness probe (exposes no mail or secrets)
+// Unauthenticated liveness probe (exposes no mail, config, or secrets).
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'proton-mail-mcp', version: '1.0.0' });
 });
@@ -332,7 +340,7 @@ function requireAuth(
 
 app.use('/mcp', requireAuth);
 
-// Authenticated deep readiness probe verifying Bridge IMAP connectivity
+// Authenticated deep readiness probe verifying live Bridge IMAP connectivity.
 app.get('/ready', requireAuth, async (_req, res) => {
   try {
     const result = await imap.ping();
@@ -346,27 +354,40 @@ app.get('/ready', requireAuth, async (_req, res) => {
   }
 });
 
-app.post('/mcp', async (req, res) => {
+/**
+ * Shared handler for POST /mcp (JSON-RPC) and GET /mcp (SSE stream) using stateless transport.
+ */
+async function handleMcpRequest(req: express.Request, res: express.Response, body?: unknown): Promise<void> {
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   const server = buildServer();
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
-  res.on('close', async () => {
-    await server.close();
-    await transport.close();
+  res.on('close', () => {
+    void server.close();
+    void transport.close();
   });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, body);
+}
+
+app.post('/mcp', async (req, res, next) => {
+  try {
+    await handleMcpRequest(req, res, req.body);
+  } catch (err) {
+    next(err);
+  }
 });
 
 // SSE channel for server-initiated messages
-app.get('/mcp', async (req, res) => {
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  const server = buildServer();
-  await server.connect(transport);
-  await transport.handleRequest(req, res);
-  res.on('close', async () => {
-    await server.close();
-    await transport.close();
-  });
+app.get('/mcp', async (req, res, next) => {
+  try {
+    await handleMcpRequest(req, res);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Method-not-allowed on unsupported verbs (e.g. DELETE in stateless mode) per MCP HTTP spec.
+app.delete('/mcp', requireAuth, (_req, res) => {
+  res.status(405).json({ error: 'Method Not Allowed (stateless server)' });
 });
 
 const { port } = config;

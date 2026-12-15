@@ -1,3 +1,15 @@
+/**
+ * Proton Mail Bridge IMAP client wrapper.
+ *
+ * Design invariants:
+ * - Connects per-operation (`withClient`) rather than holding a long-lived idle socket,
+ *   because Bridge runs locally on 127.0.0.1 and polls Proton's API every ~20s without
+ *   supporting true IMAP IDLE push. Short-lived connections avoid stale socket hangs.
+ * - Opens read mailboxes with `{ readOnly: true }` so reading or searching never mutates
+ *   `\Seen` flags unless the user explicitly inspects mail in Proton Mail.
+ * - Never sends email: outbound actions only `APPEND` to the special-use `\Drafts` box.
+ */
+
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 
@@ -35,11 +47,24 @@ export interface ImapConfig {
   pass: string;
 }
 
+/** Max body characters returned to the LLM so giant newsletters cannot overflow context. */
+const MAX_BODY_CHARS = 32_000;
+
 /**
  * Strip CR and LF from header values so untrusted strings cannot inject arbitrary RFC 2822 headers.
  */
 export function sanitizeHeader(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+/**
+ * Extract a bare email address from a display-name string like `"Alice <alice@example.com>"`.
+ * Falls back to the trimmed sanitized input if no angle-bracket address is present.
+ */
+export function extractEmailAddress(value: string): string {
+  const clean = sanitizeHeader(value);
+  const match = clean.match(/<([^<>\s]+@[^<>\s]+)>/);
+  return match ? match[1] : clean;
 }
 
 /**
@@ -82,7 +107,8 @@ export class ImapClient {
       host: this.cfg.host,
       port: this.cfg.port,
       secure: false,
-      // Bridge issues a self-signed certificate on localhost (127.0.0.1)
+      // Bridge issues a self-signed certificate on localhost (127.0.0.1);
+      // pinning TLS >= 1.2 without CA verification is safe strictly on loopback.
       tls: { rejectUnauthorized: false, minVersion: 'TLSv1.2' },
       auth: { user: this.cfg.user, pass: this.cfg.pass },
       logger: false,
@@ -90,17 +116,27 @@ export class ImapClient {
   }
 
   /**
-   * Verify Bridge IMAP reachability and authentication without mutating state.
+   * Open an authenticated IMAP session, run `fn`, and always log out cleanly.
    */
-  async ping(): Promise<{ ok: true; mailboxes: string[] }> {
+  private async withClient<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
     const client = this.connect();
     await client.connect();
     try {
+      return await fn(client);
+    } finally {
+      // Best-effort logout so an already-closed socket doesn't mask the real error.
+      await client.logout().catch(() => {});
+    }
+  }
+
+  /**
+   * Verify Bridge IMAP reachability and authentication without mutating state.
+   */
+  async ping(): Promise<{ ok: true; mailboxes: string[] }> {
+    return this.withClient(async (client) => {
       const boxes = await client.list();
       return { ok: true, mailboxes: boxes.map((b) => b.path) };
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   /**
@@ -115,21 +151,33 @@ export class ImapClient {
     return byName ? byName.path : fallback;
   }
 
+  /**
+   * Map raw ImapFlow envelope metadata into a compact summary DTO.
+   */
+  private toSummary(
+    msg: { uid: number; envelope?: { subject?: string; from?: Array<{ address?: string }>; date?: Date; messageId?: string }; flags?: Set<string> },
+    mailbox: string
+  ): EmailSummary {
+    return {
+      uid: String(msg.uid),
+      mailbox,
+      subject: msg.envelope?.subject ?? '(no subject)',
+      from: msg.envelope?.from?.[0]?.address ?? '',
+      date: msg.envelope?.date?.toISOString() ?? '',
+      seen: msg.flags?.has('\\Seen') ?? false,
+      messageId: msg.envelope?.messageId ?? null,
+    };
+  }
+
   async listMailboxes(): Promise<Array<{ path: string; specialUse: string | null }>> {
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const boxes = await client.list();
       return boxes.map((b) => ({ path: b.path, specialUse: b.specialUse ?? null }));
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   async listInbox(limit: number, unreadOnly: boolean, mailbox = 'INBOX'): Promise<EmailSummary[]> {
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const box = await client.mailboxOpen(mailbox, { readOnly: true });
       if (!box.exists) return [];
 
@@ -140,42 +188,19 @@ export class ImapClient {
         const slice = uids.slice(-limit);
         const messages: EmailSummary[] = [];
         for await (const msg of client.fetch(slice, { uid: true, envelope: true, flags: true }, { uid: true })) {
-          messages.push({
-            uid: String(msg.uid),
-            mailbox,
-            subject: msg.envelope?.subject ?? '(no subject)',
-            from: msg.envelope?.from?.[0]?.address ?? '',
-            date: msg.envelope?.date?.toISOString() ?? '',
-            seen: msg.flags?.has('\\Seen') ?? false,
-            messageId: msg.envelope?.messageId ?? null,
-          });
+          messages.push(this.toSummary(msg, mailbox));
         }
         return messages.reverse();
       }
 
       const start = Math.max(1, box.exists - limit + 1);
       const messages: EmailSummary[] = [];
-
-      for await (const msg of client.fetch(`${start}:*`, {
-        uid: true,
-        envelope: true,
-        flags: true,
-      })) {
-        messages.push({
-          uid: String(msg.uid),
-          mailbox,
-          subject: msg.envelope?.subject ?? '(no subject)',
-          from: msg.envelope?.from?.[0]?.address ?? '',
-          date: msg.envelope?.date?.toISOString() ?? '',
-          seen: msg.flags?.has('\\Seen') ?? false,
-          messageId: msg.envelope?.messageId ?? null,
-        });
+      for await (const msg of client.fetch(`${start}:*`, { uid: true, envelope: true, flags: true })) {
+        messages.push(this.toSummary(msg, mailbox));
       }
 
       return messages.reverse().slice(0, limit);
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   async searchInbox(params: {
@@ -187,9 +212,7 @@ export class ImapClient {
     mailbox?: string;
   }): Promise<EmailSummary[]> {
     const mailbox = params.mailbox ?? 'INBOX';
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const box = await client.mailboxOpen(mailbox, { readOnly: true });
       if (!box.exists) return [];
 
@@ -206,34 +229,20 @@ export class ImapClient {
       const slice = uids.slice(-params.limit);
       const messages: EmailSummary[] = [];
       for await (const msg of client.fetch(slice, { uid: true, envelope: true, flags: true }, { uid: true })) {
-        messages.push({
-          uid: String(msg.uid),
-          mailbox,
-          subject: msg.envelope?.subject ?? '(no subject)',
-          from: msg.envelope?.from?.[0]?.address ?? '',
-          date: msg.envelope?.date?.toISOString() ?? '',
-          seen: msg.flags?.has('\\Seen') ?? false,
-          messageId: msg.envelope?.messageId ?? null,
-        });
+        messages.push(this.toSummary(msg, mailbox));
       }
       return messages.reverse();
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   async getMessage(uid: string, mailbox = 'INBOX'): Promise<EmailMessage | null> {
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       await client.mailboxOpen(mailbox, { readOnly: true });
       const msg = await client.fetchOne(uid, { envelope: true, source: true }, { uid: true });
       if (!msg || !msg.source) return null;
 
       return await this.parseSource(uid, mailbox, msg.envelope, msg.source);
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   /**
@@ -241,9 +250,7 @@ export class ImapClient {
    * INBOX and Sent so Chatbox gets full back-and-forth context.
    */
   async getThread(uid: string, mailbox = 'INBOX'): Promise<EmailMessage[]> {
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       await client.mailboxOpen(mailbox, { readOnly: true });
       const seed = await client.fetchOne(uid, { envelope: true, source: true }, { uid: true });
       if (!seed || !seed.source) return [];
@@ -278,6 +285,7 @@ export class ImapClient {
           }
 
           if (matchedUids.size === 0) continue;
+          // Cap per-mailbox fetch at 25 messages so massive threads remain responsive.
           const uidList = Array.from(matchedUids).slice(-25);
           for await (const m of client.fetch(uidList, { envelope: true, source: true }, { uid: true })) {
             if (!m.source) continue;
@@ -291,9 +299,7 @@ export class ImapClient {
       }
 
       return Array.from(collected.values()).sort((a, b) => a.date.localeCompare(b.date));
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   async createDraft(params: {
@@ -303,13 +309,11 @@ export class ImapClient {
     inReplyTo?: string;
     references?: string[];
   }): Promise<{ draftsMailbox: string }> {
-    const client = this.connect();
-    await client.connect();
-    try {
+    return this.withClient(async (client) => {
       const draftsMailbox = await this.resolveMailbox(client, '\\Drafts', 'Drafts');
       const lines = [
-        `From: <${sanitizeHeader(this.cfg.user)}>`,
-        `To: <${sanitizeHeader(params.to)}>`,
+        `From: <${extractEmailAddress(this.cfg.user)}>`,
+        `To: <${extractEmailAddress(params.to)}>`,
         `Subject: ${sanitizeHeader(params.subject)}`,
         `Date: ${new Date().toUTCString()}`,
         `MIME-Version: 1.0`,
@@ -321,13 +325,12 @@ export class ImapClient {
         lines.push(`In-Reply-To: ${replyId}`);
         lines.push(`References: ${refs.join(' ')}`);
       }
+      // RFC 2822 requires CRLF line endings for IMAP APPEND.
       lines.push('', params.body.replace(/\r?\n/g, '\r\n'));
 
       await client.append(draftsMailbox, Buffer.from(lines.join('\r\n'), 'utf-8'), ['\\Draft', '\\Seen']);
       return { draftsMailbox };
-    } finally {
-      await client.logout();
-    }
+    });
   }
 
   private async parseSource(
@@ -370,9 +373,8 @@ export class ImapClient {
       messageId: parsed.messageId ?? envelope?.messageId ?? null,
       inReplyTo: parsed.inReplyTo ?? null,
       references: refs,
-      // Cap huge newsletters/bodies so LLM context is never blown up
-      textBody: (parsed.text ?? '').slice(0, 32_000),
-      htmlBody: parsed.text ? null : typeof parsed.html === 'string' ? parsed.html.slice(0, 32_000) : null,
+      textBody: (parsed.text ?? '').slice(0, MAX_BODY_CHARS),
+      htmlBody: parsed.text ? null : typeof parsed.html === 'string' ? parsed.html.slice(0, MAX_BODY_CHARS) : null,
       attachments: (parsed.attachments ?? []).map((att) => ({
         filename: att.filename ?? 'unnamed',
         contentType: att.contentType,

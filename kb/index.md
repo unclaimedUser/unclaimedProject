@@ -37,8 +37,10 @@ chat handoffs.
 ## kb layout
 
 - `kb/conventions.md` — naming, git, gates, cost rules
-- `kb/decisions/NNNN-short-title.md` — one decision per file, never rewritten; supersede with a new one
-- `kb/projects/<name>.md` — one brief per project
+- `kb/decisions/0001-calendar-via-device-service.md` — Calendar via Chatbox device service
+- `kb/decisions/0002-drop-d1-kb-sync.md` — Drop D1 KB mirror in favor of GitHub MCP + checkouts
+- `kb/projects/unclaimedlight.md` — unclaimedLight static photography portfolio brief
+- `kb/projects/proton-mail-mcp.md` — Proton Mail Bridge + MCP integration brief
 
 All files pass `npm run check:kb`: kebab-case names, H1 on line 1.
 

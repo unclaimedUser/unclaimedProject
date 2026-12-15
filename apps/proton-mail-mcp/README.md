@@ -1,148 +1,138 @@
 # proton-mail-mcp
 
-MCP server that connects Chatbox (or any MCP client) to a Proton Mail mailbox via the Proton Mail Bridge running on a local or VPS Linux machine.
+MCP server that connects Chatbox (or any MCP client) to a Proton Mail mailbox via headless Proton Mail Bridge on an always-on Linux VPS.
 
-**Default mode is Drafts-only** — the server never auto-sends. All outbound messages are staged in the `Drafts` folder for manual review and sending via the Proton Mail client.
+**Default mode is Drafts-only** — the server never auto-sends. All outbound replies are staged in Proton's `Drafts` folder for manual review and sending from Proton Mail.
 
 ---
 
 ## Architecture
 
-```
+```text
 Chatbox / MCP client
         │  HTTPS + Bearer token
         ▼
-Cloudflare Tunnel → localhost:3000
+Cloudflare Tunnel → 127.0.0.1:3000
         │
-proton-mail-mcp (Node.js)
+proton-mail-mcp (Node.js 22 + SQLite WAL)
         │
-  IMAP 127.0.0.1:1143
+  IMAP 127.0.0.1:1143 (STARTTLS)
         │
-Proton Mail Bridge → Proton Mail servers
+proton-bridge --noninteractive → Proton Mail Cloud (Source & Send)
 ```
 
 ---
 
-## Prerequisites
+## One-Command VPS Bootstrap (Ubuntu 24.04 LTS)
 
-1. **Proton Mail Bridge** installed and running on the same machine. The Bridge exposes:
-   - IMAP on `127.0.0.1:1143`
-   - SMTP on `127.0.0.1:1025` (not used by this server; Drafts-only)
-2. **Node.js 22+**
-3. **Cloudflare Tunnel** (`cloudflared`) to expose the server safely without opening a port.
-
----
-
-## Setup
+`deploy/bootstrap-vps.sh` automates Node 22, `cloudflared`, headless `proton-bridge` (`make build-nogui`, avoiding GUI/Qt dependencies), `pass`/GPG keystore, building the MCP server, generating a random `MCP_AUTH_TOKEN` in `.env`, and installing the `systemd` services.
 
 ```bash
-cp .env.example .env
-# edit .env — fill in IMAP_PASS (Bridge-generated) and MCP_AUTH_TOKEN (random secret)
-
-npm install
-npm run build
-npm start
+curl -fsSL https://raw.githubusercontent.com/unclaimedUser/unclaimedProject/main/apps/proton-mail-mcp/deploy/bootstrap-vps.sh | sudo bash
 ```
 
-### Environment variables
+Then run the one-time interactive Bridge login (required for Proton 2FA):
+
+```bash
+sudo -u proton proton-bridge --cli
+# inside CLI:
+login
+info
+exit
+```
+
+Put your Proton address (`IMAP_USER`) and Bridge-generated password (`IMAP_PASS` from `info`) into `/home/proton/app/apps/proton-mail-mcp/.env`, then start both services:
+
+```bash
+sudo systemctl start proton-bridge proton-mail-mcp
+curl -s http://127.0.0.1:3000/health
+```
+
+---
+
+## Cloudflare Tunnel Setup
+
+Create a tunnel (using a dedicated subdomain like `mail-mcp.<your-domain>` — **never** modify Proton Mail MX/SPF/DKIM/DMARC/TXT records):
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create proton-mail-mcp
+cloudflared tunnel route dns proton-mail-mcp mail-mcp.example.com
+```
+
+`/etc/cloudflared/config.yml`:
+
+```yaml
+tunnel: <tunnel-id>
+credentials-file: /root/.cloudflared/<tunnel-id>.json
+
+ingress:
+  - hostname: mail-mcp.example.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+```
+
+Install `cloudflared` as a service:
+
+```bash
+sudo cloudflared service install
+sudo systemctl enable --now cloudflared
+```
+
+Connect Chatbox to `https://mail-mcp.example.com/mcp` with header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+
+---
+
+## Environment Variables
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `IMAP_HOST` | ✓ | — | Bridge IMAP host (usually `127.0.0.1`) |
+| `IMAP_HOST` | ✓ | — | Bridge IMAP host (`127.0.0.1`) |
 | `IMAP_PORT` | | `1143` | Bridge IMAP port |
-| `IMAP_USER` | ✓ | — | Your Proton Mail address |
-| `IMAP_PASS` | ✓ | — | Bridge-generated password (not your login password) |
+| `IMAP_USER` | ✓ | — | Full Proton Mail address |
+| `IMAP_PASS` | ✓ | — | Bridge-generated password (not login password) |
 | `MCP_AUTH_TOKEN` | ✓ | — | Bearer token for MCP clients |
 | `PORT` | | `3000` | Local HTTP listen port |
 | `DB_PATH` | | `./tasks.db` | SQLite file path |
 
 ---
 
-## MCP tools
+## MCP Tools
 
 | Tool | Description |
 |---|---|
-| `list_inbox` | List recent INBOX messages (`limit`, `unread_only`) |
-| `get_thread` | Fetch a message by IMAP UID |
-| `create_draft` | Append a draft to the Drafts folder (never sends) |
-| `handoff_task` | Create a tracked task tied to an email |
-| `list_tasks` | List tasks, optionally filtered by `status` |
-| `update_task` | Advance task status or attach a proposal/notes |
+| `mail_list_inbox` | List recent INBOX messages (`limit`, `unread_only`) |
+| `mail_search_inbox` | Search INBOX by `from`, `subject`, `text`, or `unread_only` |
+| `mail_get_message` | Fetch & MIME-parse a message by IMAP UID (`textBody`, headers, attachment metadata) |
+| `mail_create_draft` | Append a draft to Proton's `Drafts` folder (never auto-sends) |
+| `task_handoff` | Create a tracked task tied to an email (`open`) |
+| `task_list` | List tracked tasks, optionally filtered by `status` |
+| `task_update` | Advance task status or attach a proposal/notes |
 
-### Task state machine
+### Task State Machine
 
-```
+```text
 open → proposal_ready → awaiting_send → resolved
   └──────────────────────────────────→ resolved
 ```
 
 ---
 
-## Running tests
+## Tests
 
 ```bash
 npm test
 ```
 
-Tests use an in-memory SQLite database and mock no network calls (IMAP is not exercised in unit tests).
+What tests cover:
+- `src/tests/config.test.ts`: required env var checks, defaults, port validation, and `sanitizeHeader` CR/LF injection stripping.
+- `src/tests/tasks.test.ts`: SQLite task creation, horizon storage, status filtering, and all valid/invalid state-machine transitions.
+- `src/tests/auth.test.ts`: constant-time Bearer token comparison (`isAuthorized`).
 
 ---
 
-## systemd service
+## Security Notes
 
-Create `/etc/systemd/system/proton-mail-mcp.service`:
-
-```ini
-[Unit]
-Description=Proton Mail MCP server
-After=network.target
-
-[Service]
-Type=simple
-User=proton
-WorkingDirectory=/home/proton/proton-mail-mcp
-EnvironmentFile=/home/proton/proton-mail-mcp/.env
-ExecStart=/usr/bin/node dist/index.js
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now proton-mail-mcp
-```
-
----
-
-## Cloudflare Tunnel
-
-```bash
-cloudflared tunnel create proton-mail-mcp
-cloudflared tunnel route dns proton-mail-mcp mcp.yourdomain.com
-```
-
-`config.yml` (in `~/.cloudflared/`):
-
-```yaml
-tunnel: <tunnel-id>
-credentials-file: /home/proton/.cloudflared/<tunnel-id>.json
-
-ingress:
-  - hostname: mcp.yourdomain.com
-    service: http://127.0.0.1:3000
-  - service: http_status:404
-```
-
-Configure your MCP client to point at `https://mcp.yourdomain.com/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>`.
-
----
-
-## Security notes
-
-- **DNS records are never touched.** Proton Mail MX/SPF/DKIM/DMARC records must not be modified.
-- The server binds only to `127.0.0.1`; it is not reachable from the network without the Tunnel.
-- The Bridge password is a one-way token generated by the Bridge; it is distinct from your Proton login credentials.
-- Rotate `MCP_AUTH_TOKEN` by updating `.env` and restarting the service.
+- **DNS records:** Proton Mail MX/SPF/DKIM/DMARC/TXT records are never touched.
+- **Local-only bind:** Both Bridge (`127.0.0.1:1143`) and `proton-mail-mcp` (`127.0.0.1:3000`) bind only to loopback; external access goes solely through Cloudflare Tunnel + Bearer auth.
+- **Drafts-only:** No SMTP credentials or send paths are wired in v0.1.

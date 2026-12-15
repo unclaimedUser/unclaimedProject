@@ -1,0 +1,21 @@
+[Unit]
+Description=Proton Mail MCP server
+After=network-online.target proton-bridge.service
+Wants=proton-bridge.service
+
+[Service]
+Type=simple
+User=proton
+Group=proton
+WorkingDirectory=/home/proton/app/apps/proton-mail-mcp
+EnvironmentFile=/home/proton/app/apps/proton-mail-mcp/.env
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=5
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

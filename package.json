@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test \"tools/**/*.test.mjs\" && npm run test:apps",
-    "test:apps": "npm --prefix apps/unclaimedlight-web ci --no-audit --no-fund && npm --prefix apps/unclaimedlight-web test",
+    "test:apps": "npm --prefix apps/unclaimedlight-web ci --no-audit --no-fund && npm --prefix apps/unclaimedlight-web test && npm --prefix apps/proton-mail-mcp install --no-audit --no-fund && npm --prefix apps/proton-mail-mcp run build && npm --prefix apps/proton-mail-mcp test",
     "check:kb": "node tools/check-kb.mjs"
   }
 }

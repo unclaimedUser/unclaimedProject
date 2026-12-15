@@ -1,0 +1,22 @@
+[Unit]
+Description=Proton Mail Bridge (headless non-interactive)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=proton
+Group=proton
+WorkingDirectory=/home/proton
+ExecStart=/usr/local/bin/proton-bridge --noninteractive
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/proton-bridge/activity.log
+StandardError=append:/var/log/proton-bridge/error.log
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

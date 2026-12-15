@@ -1,6 +1,6 @@
 # proton-mail-mcp
 
-MCP server that connects Chatbox (or any MCP client) to a Proton Mail mailbox via headless Proton Mail Bridge on an always-on Linux VPS.
+MCP server (v1.0.0) that connects Chatbox (or any MCP client) to a Proton Mail mailbox via headless Proton Mail Bridge on an always-on Linux VPS.
 
 **Default mode is Drafts-only** — the server never auto-sends. All outbound replies are staged in Proton's `Drafts` folder for manual review and sending from Proton Mail.
 
@@ -14,7 +14,7 @@ Chatbox / MCP client
         ▼
 Cloudflare Tunnel → 127.0.0.1:3000
         │
-proton-mail-mcp (Node.js 22 + SQLite WAL)
+proton-mail-mcp v1.0 (Node.js 22 + SQLite WAL)
         │
   IMAP 127.0.0.1:1143 (STARTTLS)
         │
@@ -50,7 +50,7 @@ curl -s http://127.0.0.1:3000/health
 
 ---
 
-## Cloudflare Tunnel Setup
+## Cloudflare Tunnel & Smoke Test
 
 Create a tunnel (using a dedicated subdomain like `mail-mcp.<your-domain>` — **never** modify Proton Mail MX/SPF/DKIM/DMARC/TXT records):
 
@@ -72,11 +72,12 @@ ingress:
   - service: http_status:404
 ```
 
-Install `cloudflared` as a service:
+Install `cloudflared` as a service, run the v1.0 smoke test, and connect Chatbox:
 
 ```bash
 sudo cloudflared service install
 sudo systemctl enable --now cloudflared
+bash /home/proton/app/apps/proton-mail-mcp/deploy/smoke-test.sh https://mail-mcp.example.com <MCP_AUTH_TOKEN>
 ```
 
 Connect Chatbox to `https://mail-mcp.example.com/mcp` with header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
@@ -97,17 +98,31 @@ Connect Chatbox to `https://mail-mcp.example.com/mcp` with header `Authorization
 
 ---
 
-## MCP Tools
+## HTTP Endpoints
+
+| Path | Auth | Description |
+|---|---|---|
+| `GET /health` | None | Liveness probe (`status`, `version`) |
+| `GET /ready` | Bearer | Readiness probe — verifies Bridge IMAP connection & mailbox count |
+| `POST /mcp` | Bearer | Streamable HTTP MCP endpoint |
+| `GET /mcp` | Bearer | SSE channel for MCP server messages |
+
+---
+
+## MCP Tools (v1.0)
 
 | Tool | Description |
 |---|---|
-| `mail_list_inbox` | List recent INBOX messages (`limit`, `unread_only`) |
-| `mail_search_inbox` | Search INBOX by `from`, `subject`, `text`, or `unread_only` |
-| `mail_get_message` | Fetch & MIME-parse a message by IMAP UID (`textBody`, headers, attachment metadata) |
-| `mail_create_draft` | Append a draft to Proton's `Drafts` folder (never auto-sends) |
-| `task_handoff` | Create a tracked task tied to an email (`open`) |
-| `task_list` | List tracked tasks, optionally filtered by `status` |
-| `task_update` | Advance task status or attach a proposal/notes |
+| `mail_list_mailboxes` | List available Proton IMAP folders & labels |
+| `mail_list_inbox` | List recent messages in INBOX or another folder (`limit`, `unread_only`, `mailbox`) |
+| `mail_search_inbox` | Search by `from`, `subject`, `text`, or `unread_only` |
+| `mail_get_message` | Fetch & MIME-parse a message (`textBody`, `replyTo`, `messageId`, `references`, attachments) |
+| `mail_get_thread` | Fetch the full thread across INBOX + Sent in chronological order |
+| `mail_create_draft` | Append a draft to Proton's `Drafts` folder with `In-Reply-To`/`References` (never auto-sends) |
+| `task_handoff` | Create a tracked task tied to an email (`email_uid`, `message_id`, `prompt`, `horizon`) |
+| `task_list` | List tracked tasks (defaults to active/non-resolved unless filtered) |
+| `task_update` | Advance task status, set `outcome` (`done` / `proposal`), or attach proposal/notes |
+| `task_stage_proposal` | Sign off on a task proposal: saves reply to Proton `Drafts` & marks `awaiting_send` |
 
 ### Task State Machine
 
@@ -125,8 +140,8 @@ npm test
 ```
 
 What tests cover:
-- `src/tests/config.test.ts`: required env var checks, defaults, port validation, and `sanitizeHeader` CR/LF injection stripping.
-- `src/tests/tasks.test.ts`: SQLite task creation, horizon storage, status filtering, and all valid/invalid state-machine transitions.
+- `src/tests/config.test.ts`: required env var checks, defaults, port validation, `sanitizeHeader`, `buildReferences`, and `ensureReplySubject`.
+- `src/tests/tasks.test.ts`: SQLite task creation, `message_id`/`outcome`/`horizon` storage, active vs. resolved filtering, and all valid/invalid state-machine transitions.
 - `src/tests/auth.test.ts`: constant-time Bearer token comparison (`isAuthorized`).
 
 ---
@@ -135,4 +150,4 @@ What tests cover:
 
 - **DNS records:** Proton Mail MX/SPF/DKIM/DMARC/TXT records are never touched.
 - **Local-only bind:** Both Bridge (`127.0.0.1:1143`) and `proton-mail-mcp` (`127.0.0.1:3000`) bind only to loopback; external access goes solely through Cloudflare Tunnel + Bearer auth.
-- **Drafts-only:** No SMTP credentials or send paths are wired in v0.1.
+- **Drafts-only:** No SMTP credentials or send paths are wired in v1.0.

@@ -1,9 +1,20 @@
+/**
+ * SQLite persistence and state machine for email-backed tasks.
+ *
+ * Keeps handed-over tasks durable across restarts and enforces a strict lifecycle:
+ *   open -> proposal_ready -> awaiting_send -> resolved
+ *     \--------------------------------------> resolved (for one-shot "done" tasks)
+ */
+
 import Database from 'better-sqlite3';
 
 export type TaskStatus = 'open' | 'proposal_ready' | 'awaiting_send' | 'resolved';
 export type TaskOutcome = 'pending' | 'done' | 'proposal';
 
-// State machine: maps each status to the statuses it may transition to
+/**
+ * Allowed forward-only state transitions. Terminal `resolved` tasks cannot reopen,
+ * preventing accidental re-drafting or duplicate replies after a human sends an email.
+ */
 export const VALID_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
   open: ['proposal_ready', 'resolved'],
   proposal_ready: ['awaiting_send', 'resolved'],
@@ -32,10 +43,14 @@ export class TaskDB {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
-    // WAL mode prevents reader/writer lock contention if another process inspects the DB
+    // WAL mode avoids reader/writer lock contention and speeds up durability on disk,
+    // while in-memory test databases skip WAL because `:memory:` does not support it.
     if (dbPath !== ':memory:') {
       this.db.pragma('journal_mode = WAL');
+      // Wait briefly if another process (e.g. backup/inspection) holds a read lock.
+      this.db.pragma('busy_timeout = 5000');
     }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS tasks (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,10 +69,13 @@ export class TaskDB {
       )
     `);
     this.ensureMigrations();
+    // Speed up filtered active-task listings and UID lookups as the task log grows.
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks (status, created_at DESC, id DESC)');
   }
 
   /**
-   * Idempotent schema migrations so v0.1 databases on the VPS upgrade cleanly in place.
+   * Idempotent schema migrations so v0.1 databases on the VPS upgrade cleanly in place
+   * without losing open tasks.
    */
   private ensureMigrations(): void {
     const cols = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
@@ -70,6 +88,9 @@ export class TaskDB {
     }
   }
 
+  /**
+   * Persist a new task created from an email handoff.
+   */
   createTask(params: {
     email_uid: string;
     message_id?: string;
@@ -99,10 +120,17 @@ export class TaskDB {
     return this.getTask(Number(result.lastInsertRowid))!;
   }
 
+  /**
+   * Fetch a single task by primary key.
+   */
   getTask(id: number): Task | undefined {
     return this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Task | undefined;
   }
 
+  /**
+   * List tasks newest-first. When no explicit status is provided, callers can hide
+   * resolved items (`includeResolved = false`) to keep daily triage focused.
+   */
   listTasks(status?: TaskStatus, includeResolved = true): Task[] {
     if (status) {
       return this.db
@@ -117,6 +145,10 @@ export class TaskDB {
     return this.db.prepare('SELECT * FROM tasks ORDER BY created_at DESC, id DESC').all() as Task[];
   }
 
+  /**
+   * Update a task while enforcing `VALID_TRANSITIONS`.
+   * Returns the original task untouched (preserving `updated_at`) if no fields changed.
+   */
   updateTask(
     id: number,
     updates: { status?: TaskStatus; outcome?: TaskOutcome; proposal_text?: string; notes?: string }

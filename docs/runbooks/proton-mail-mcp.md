@@ -4,7 +4,12 @@ Operational guide for `apps/proton-mail-mcp` (v1.0 VPS bootstrap, Bridge auth, C
 
 ## 1. Provision VPS (owner, one-time)
 
-- **Provider:** Hetzner Cloud **CX22** (2 vCPU, 4 GB RAM, Ubuntu 24.04 LTS, EU location).
+- **Recommended specs:** Ubuntu 24.04 LTS (`amd64` or `arm64`), 2+ GB RAM (the bootstrap script auto-adds a 2 GB swapfile if RAM < 3 GB).
+- **Cost-effective EU options (Dec 2026):**
+  - **OVHcloud `VPS-1`** (2 vCPU / 4 GB RAM, ~€4–5/mo).
+  - **netcup `VPS Lite 1 G12.5s`** (2 vCPU / 4 GB RAM, ~€4.92/mo) or **`VPS nano G11.5s`** (2 vCPU / 2 GB RAM, ~€3.10/mo).
+  - **Hetzner** only if Cost-Optimized `CX23`/`CAX11` (~€6/mo) is back in stock; avoid `CPX22` (~€20/mo) unless needed.
+- **Note:** **IPv6-only VPS works too** (saves ~€0.50–1/mo on some providers) because `cloudflared` connects outbound and only `127.0.0.1` is used locally — just ensure GitHub/apt outbound connectivity works (or keep standard IPv4+IPv6 for simplicity).
 - Add your SSH key so you can connect from iPhone (e.g. Termius).
 
 ## 2. Bootstrap software (automated)
@@ -15,7 +20,7 @@ Run as `root` on the fresh Ubuntu 24.04 server:
 curl -fsSL https://raw.githubusercontent.com/unclaimedUser/unclaimedProject/main/apps/proton-mail-mcp/deploy/bootstrap-vps.sh | sudo bash
 ```
 
-This installs Node.js 22, `cloudflared`, `pass`/GPG, headless `proton-bridge` (`make build-nogui`), builds `apps/proton-mail-mcp`, generates `/home/proton/app/apps/proton-mail-mcp/.env` with a fresh `MCP_AUTH_TOKEN`, and installs the `systemd` units.
+This auto-detects `amd64`/`arm64`, adds swap on ≤2 GB boxes, installs Node.js 22, `cloudflared`, `pass`/GPG, compiles headless `proton-bridge` (`make build-nogui`), builds `apps/proton-mail-mcp`, generates `/home/proton/app/apps/proton-mail-mcp/.env` with a fresh `MCP_AUTH_TOKEN`, and installs the `systemd` units.
 
 ## 3. Authenticate Proton Mail Bridge (owner, one-time)
 

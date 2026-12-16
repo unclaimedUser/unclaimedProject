@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap script for Ubuntu 24.04 LTS (Hetzner CX22 or similar).
+# Bootstrap script for Ubuntu 24.04 LTS on any standard x86_64 (amd64) or ARM64 (aarch64) VPS
+# (2 GB+ RAM recommended; auto-provisions a 2 GB swapfile if RAM < 3 GB so Go + Bridge compile cleanly).
 # Installs: Node.js 22, headless Proton Mail Bridge (built with -nogui so no Qt/X11 needed),
 # cloudflared, proton-mail-mcp, and systemd units.
 #
@@ -19,6 +20,36 @@ APP_DIR="/home/${PROTON_USER}/app"
 MCP_DIR="${APP_DIR}/apps/proton-mail-mcp"
 DATA_DIR="/home/${PROTON_USER}/data"
 
+# Map uname architecture to Go and Debian/cloudflared release naming (supports amd64 and arm64).
+UNAME_ARCH=$(uname -m)
+case "${UNAME_ARCH}" in
+  x86_64|amd64)
+    GO_ARCH="amd64"
+    DEB_ARCH="amd64"
+    ;;
+  aarch64|arm64)
+    GO_ARCH="arm64"
+    DEB_ARCH="arm64"
+    ;;
+  *)
+    echo "Unsupported CPU architecture: ${UNAME_ARCH} (expected x86_64 or aarch64)" >&2
+    exit 1
+    ;;
+esac
+
+echo "==> [0/7] Architecture: ${DEB_ARCH} — checking memory & swap"
+TOTAL_MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+if [ "${TOTAL_MEM_MB}" -lt 3072 ] && ! swapon --show | grep -q '/swapfile'; then
+  echo "Detected ${TOTAL_MEM_MB} MB RAM (< 3 GB); creating 2 GB swapfile for safe Bridge compilation..."
+  fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  if ! grep -q '^/swapfile ' /etc/fstab; then
+    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  fi
+fi
+
 echo "==> [1/7] System packages & Go toolchain prerequisites"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
@@ -33,10 +64,10 @@ if ! command -v node >/dev/null 2>&1 || ! node -v | grep -qE '^v22\.'; then
   apt-get install -y nodejs
 fi
 
-echo "==> [3/7] cloudflared"
+echo "==> [3/7] cloudflared (${DEB_ARCH})"
 if ! command -v cloudflared >/dev/null 2>&1; then
   curl -fsSL -o /tmp/cloudflared.deb \
-    https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${DEB_ARCH}.deb"
   dpkg -i /tmp/cloudflared.deb
   rm -f /tmp/cloudflared.deb
 fi
@@ -53,16 +84,16 @@ if ! sudo -u "${PROTON_USER}" pass ls >/dev/null 2>&1; then
   sudo -u "${PROTON_USER}" pass init "ProtonMail Bridge"
 fi
 
-echo "==> [5/7] Build headless Proton Mail Bridge (nogui)"
+echo "==> [5/7] Build headless Proton Mail Bridge (nogui, ${GO_ARCH})"
 if ! command -v proton-bridge >/dev/null 2>&1; then
   # Proton Bridge go.mod requires Go >= 1.26.1 (with GOTOOLCHAIN=auto fallback if needed)
   GO_VER="1.26.12"
   if [ ! -x /usr/local/go/bin/go ] || ! /usr/local/go/bin/go version | grep -q "go1\.2[67]"; then
-    curl -fsSL -o "/tmp/go${GO_VER}.linux-amd64.tar.gz" \
-      "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz"
+    curl -fsSL -o "/tmp/go${GO_VER}.linux-${GO_ARCH}.tar.gz" \
+      "https://go.dev/dl/go${GO_VER}.linux-${GO_ARCH}.tar.gz"
     rm -rf /usr/local/go
-    tar -C /usr/local -xzf "/tmp/go${GO_VER}.linux-amd64.tar.gz"
-    rm -f "/tmp/go${GO_VER}.linux-amd64.tar.gz"
+    tar -C /usr/local -xzf "/tmp/go${GO_VER}.linux-${GO_ARCH}.tar.gz"
+    rm -f "/tmp/go${GO_VER}.linux-${GO_ARCH}.tar.gz"
   fi
   export PATH="/usr/local/go/bin:${PATH}"
 

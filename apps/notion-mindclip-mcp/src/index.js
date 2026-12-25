@@ -17,6 +17,26 @@ const TOOLS = [
     },
   },
   {
+    name: "list_recent_mindclip_notes",
+    description: "List the most recent sub-pages under the MindClip parent page (title, id, created_time).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Max number of notes to return (default 10, max 50)" },
+      },
+    },
+  },
+  {
+    name: "get_notes_since",
+    description: "Fetch all MindClip sub-pages created within the last N hours, including their full text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hours: { type: "number", description: "Lookback window in hours (default 24)" },
+      },
+    },
+  },
+  {
     name: "search_mindclip_notes",
     description: "Search Notion pages accessible to the MindClip integration by keyword.",
     inputSchema: {
@@ -41,14 +61,63 @@ const TOOLS = [
   {
     name: "create_mindclip_subpage",
     description:
-      "Create a new sub-page under the MindClip parent page (e.g., for AI Memory & Patterns synthesis).",
+      "Create a new sub-page under the MindClip parent page (e.g., for AI Memory & Patterns synthesis). Supports # / ## headings and - bullet lines.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Page title" },
-        content: { type: "string", description: "Plain text body content" },
+        content: { type: "string", description: "Markdown-light body content" },
       },
       required: ["title", "content"],
+    },
+  },
+  {
+    name: "find_or_create_mindclip_subpage",
+    description:
+      "Find an existing sub-page under MindClip by exact title (case-insensitive), or create it if it does not exist.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Sub-page title" },
+        content: { type: "string", description: "Initial content if created (optional)" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "append_to_mindclip_page",
+    description:
+      "Append new blocks (paragraphs, # / ## headings, - bullets) to an existing Notion page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        page_id: { type: "string", description: "Notion page UUID" },
+        content: { type: "string", description: "Markdown-light content to append" },
+      },
+      required: ["page_id", "content"],
+    },
+  },
+  {
+    name: "update_mindclip_page_title",
+    description: "Rename an existing Notion page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        page_id: { type: "string", description: "Notion page UUID" },
+        title: { type: "string", description: "New page title" },
+      },
+      required: ["page_id", "title"],
+    },
+  },
+  {
+    name: "archive_mindclip_page",
+    description: "Archive (soft-delete) a Notion page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        page_id: { type: "string", description: "Notion page UUID" },
+      },
+      required: ["page_id"],
     },
   },
 ];
@@ -90,6 +159,44 @@ function extractBlockText(block) {
   return data.rich_text.map((t) => t.plain_text).join("");
 }
 
+function textToBlocks(content) {
+  return (content || "")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .slice(0, 80)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("## ")) {
+        return {
+          object: "block",
+          type: "heading_2",
+          heading_2: { rich_text: [{ type: "text", text: { content: trimmed.slice(3, 2000) } }] },
+        };
+      }
+      if (trimmed.startsWith("# ")) {
+        return {
+          object: "block",
+          type: "heading_1",
+          heading_1: { rich_text: [{ type: "text", text: { content: trimmed.slice(2, 2000) } }] },
+        };
+      }
+      if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        return {
+          object: "block",
+          type: "bulleted_list_item",
+          bulleted_list_item: {
+            rich_text: [{ type: "text", text: { content: trimmed.slice(2, 2000) } }],
+          },
+        };
+      }
+      return {
+        object: "block",
+        type: "paragraph",
+        paragraph: { rich_text: [{ type: "text", text: { content: line.slice(0, 2000) } }] },
+      };
+    });
+}
+
 async function getPageText(pageId, token) {
   const data = await notionFetch(`/blocks/${pageId}/children?page_size=100`, token);
   return (data.results || [])
@@ -117,18 +224,21 @@ async function findParentPageId(env) {
   throw new Error(`Parent page matching "${title}" not found. Share it with your Notion integration.`);
 }
 
+async function getSortedChildPages(env) {
+  const parentId = await findParentPageId(env);
+  const children = await notionFetch(`/blocks/${parentId}/children?page_size=100`, env.NOTION_TOKEN);
+  const childPages = (children.results || []).filter((b) => b.type === "child_page");
+  childPages.sort((a, b) => new Date(b.created_time) - new Date(a.created_time));
+  return { parentId, childPages };
+}
+
 async function handleToolCall(name, args, env) {
   const token = env.NOTION_TOKEN;
   if (!token) throw new Error("NOTION_TOKEN secret is not configured.");
 
   if (name === "get_latest_mindclip_note") {
-    const parentId = await findParentPageId(env);
-    const children = await notionFetch(`/blocks/${parentId}/children?page_size=50`, token);
-    const childPages = (children.results || []).filter((b) => b.type === "child_page");
-    if (childPages.length === 0) {
-      return "No sub-pages found under MindClip yet.";
-    }
-    childPages.sort((a, b) => new Date(b.created_time) - new Date(a.created_time));
+    const { childPages } = await getSortedChildPages(env);
+    if (childPages.length === 0) return "No sub-pages found under MindClip yet.";
     const latest = childPages[0];
     const text = await getPageText(latest.id, token);
     return JSON.stringify(
@@ -141,6 +251,36 @@ async function handleToolCall(name, args, env) {
       null,
       2
     );
+  }
+
+  if (name === "list_recent_mindclip_notes") {
+    const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
+    const { childPages } = await getSortedChildPages(env);
+    return JSON.stringify(
+      childPages.slice(0, limit).map((p) => ({
+        id: p.id,
+        title: p.child_page?.title || "Untitled",
+        created_time: p.created_time,
+      })),
+      null,
+      2
+    );
+  }
+
+  if (name === "get_notes_since") {
+    const hours = Number(args.hours) || 24;
+    const cutoff = Date.now() - hours * 3600 * 1000;
+    const { childPages } = await getSortedChildPages(env);
+    const recent = childPages.filter((p) => new Date(p.created_time).getTime() >= cutoff);
+    const notes = await Promise.all(
+      recent.map(async (p) => ({
+        id: p.id,
+        title: p.child_page?.title || "Untitled",
+        created_time: p.created_time,
+        content: (await getPageText(p.id, token)) || "(Empty page)",
+      }))
+    );
+    return JSON.stringify(notes, null, 2);
   }
 
   if (name === "search_mindclip_notes") {
@@ -179,16 +319,6 @@ async function handleToolCall(name, args, env) {
 
   if (name === "create_mindclip_subpage") {
     const parentId = await findParentPageId(env);
-    const paragraphs = (args.content || "")
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .slice(0, 50)
-      .map((line) => ({
-        object: "block",
-        type: "paragraph",
-        paragraph: { rich_text: [{ type: "text", text: { content: line.slice(0, 2000) } }] },
-      }));
-
     const created = await notionFetch("/pages", token, {
       method: "POST",
       body: JSON.stringify({
@@ -196,10 +326,65 @@ async function handleToolCall(name, args, env) {
         properties: {
           title: { title: [{ type: "text", text: { content: args.title } }] },
         },
-        children: paragraphs,
+        children: textToBlocks(args.content),
       }),
     });
     return JSON.stringify({ id: created.id, url: created.url, status: "created" }, null, 2);
+  }
+
+  if (name === "find_or_create_mindclip_subpage") {
+    const { parentId, childPages } = await getSortedChildPages(env);
+    const existing = childPages.find(
+      (p) => (p.child_page?.title || "").toLowerCase() === args.title.toLowerCase()
+    );
+    if (existing) {
+      return JSON.stringify({
+        id: existing.id,
+        title: existing.child_page?.title,
+        status: "found",
+      });
+    }
+    const created = await notionFetch("/pages", token, {
+      method: "POST",
+      body: JSON.stringify({
+        parent: { page_id: parentId },
+        properties: {
+          title: { title: [{ type: "text", text: { content: args.title } }] },
+        },
+        children: textToBlocks(args.content || ""),
+      }),
+    });
+    return JSON.stringify({ id: created.id, url: created.url, status: "created" }, null, 2);
+  }
+
+  if (name === "append_to_mindclip_page") {
+    const blocks = textToBlocks(args.content);
+    if (blocks.length === 0) return "Nothing to append.";
+    await notionFetch(`/blocks/${args.page_id}/children`, token, {
+      method: "PATCH",
+      body: JSON.stringify({ children: blocks }),
+    });
+    return JSON.stringify({ page_id: args.page_id, appended_blocks: blocks.length, status: "appended" });
+  }
+
+  if (name === "update_mindclip_page_title") {
+    await notionFetch(`/pages/${args.page_id}`, token, {
+      method: "PATCH",
+      body: JSON.stringify({
+        properties: {
+          title: { title: [{ type: "text", text: { content: args.title } }] },
+        },
+      }),
+    });
+    return JSON.stringify({ page_id: args.page_id, title: args.title, status: "updated" });
+  }
+
+  if (name === "archive_mindclip_page") {
+    await notionFetch(`/pages/${args.page_id}`, token, {
+      method: "PATCH",
+      body: JSON.stringify({ archived: true }),
+    });
+    return JSON.stringify({ page_id: args.page_id, status: "archived" });
   }
 
   throw new Error(`Unknown tool: ${name}`);
@@ -242,7 +427,7 @@ export default {
       return jsonRpcResult(id, {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "notion-mindclip-mcp", version: "1.0.0" },
+        serverInfo: { name: "notion-mindclip-mcp", version: "1.1.0" },
       });
     }
 

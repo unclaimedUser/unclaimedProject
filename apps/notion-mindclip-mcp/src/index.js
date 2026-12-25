@@ -81,6 +81,9 @@ function extractTitle(page) {
 }
 
 function extractBlockText(block) {
+  if (block.type === "child_page") {
+    return `[Sub-page: ${block.child_page?.title || "Untitled"}] (id: ${block.id})`;
+  }
   const type = block.type;
   const data = block[type];
   if (!data || !Array.isArray(data.rich_text)) return "";
@@ -97,22 +100,21 @@ async function getPageText(pageId, token) {
 
 async function findParentPageId(env) {
   if (env.MINDCLIP_PAGE_ID) return env.MINDCLIP_PAGE_ID;
-  const title = env.MINDCLIP_PARENT_TITLE || "MindClip";
+  const title = (env.MINDCLIP_PARENT_TITLE || "MindClip").toLowerCase();
   const search = await notionFetch("/search", env.NOTION_TOKEN, {
     method: "POST",
     body: JSON.stringify({
       query: title,
       filter: { value: "page", property: "object" },
-      page_size: 10,
+      page_size: 20,
     }),
   });
-  const match = (search.results || []).find(
-    (p) => extractTitle(p).toLowerCase() === title.toLowerCase()
-  );
-  if (!match) {
-    throw new Error(`Parent page "${title}" not found. Share it with your Notion integration.`);
-  }
-  return match.id;
+  const results = search.results || [];
+  const exact = results.find((p) => extractTitle(p).toLowerCase() === title);
+  if (exact) return exact.id;
+  const partial = results.find((p) => extractTitle(p).toLowerCase().includes(title));
+  if (partial) return partial.id;
+  throw new Error(`Parent page matching "${title}" not found. Share it with your Notion integration.`);
 }
 
 async function handleToolCall(name, args, env) {

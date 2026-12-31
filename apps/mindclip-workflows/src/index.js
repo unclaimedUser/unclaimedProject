@@ -1,5 +1,5 @@
 /**
- * mindclip-workflows v1.2.0
+ * mindclip-workflows v1.2.1
  *
  * Proactive agent workflow trigger & multi-channel notification bridge.
  * Flow:
@@ -14,7 +14,7 @@
  */
 
 const NOTION_API_VERSION = "2025-09-03";
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 
 export default {
   async fetch(request, env) {
@@ -70,7 +70,30 @@ async function handleNotionWebhook(request, env, origin) {
   // 1. One-time Notion webhook verification handshake
   if (body.verification_token) {
     console.log("NOTION_VERIFICATION_TOKEN:", body.verification_token);
-    return jsonResponse({ ok: true, verification_received: true });
+    let ntfy_sent = false;
+    if (env.NTFY_TOPIC) {
+      const server = (env.NTFY_SERVER || "https://ntfy.sh").replace(/\/$/, "");
+      const headers = {
+        Title: "Notion Verification Token",
+        Tags: "key",
+      };
+      if (env.NTFY_TOKEN) {
+        headers.Authorization = `Bearer ${env.NTFY_TOKEN}`;
+      }
+      const res = await fetch(`${server}/${encodeURIComponent(env.NTFY_TOPIC)}`, {
+        method: "POST",
+        headers,
+        body: String(body.verification_token),
+      }).catch((err) => {
+        console.error("ntfy verification token send failed:", err);
+        return null;
+      });
+      ntfy_sent = Boolean(res?.ok);
+      if (res && !res.ok) {
+        console.error("ntfy verification token send failed:", res.status, await res.text());
+      }
+    }
+    return jsonResponse({ ok: true, verification_received: true, ntfy_sent });
   }
 
   // 2. React only to page creation / content updates

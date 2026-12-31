@@ -1,26 +1,31 @@
 /**
- * mindclip-workflows v1.0.0
+ * mindclip-workflows v1.1.0
  *
  * Proactive agent workflow trigger & two-way messaging bridge.
  * Flow:
  *   MindClip dictation -> Notion page -> POST /webhooks/notion
- *   -> fetch page text from Notion API -> proactive Telegram message (with inline buttons)
+ *   -> fetch page text from Notion API
+ *   -> log to Workflow Queue DB (if NOTION_WORKFLOW_DB_ID is set)
+ *   -> if Telegram secrets are configured: send proactive message with inline buttons
+ *      (otherwise runs cleanly in Notion-only mode with a page comment).
  *   -> user taps button or replies -> POST /webhooks/telegram
  *   -> updates Notion (comment or Workflow Queue DB) & confirms in Telegram.
  */
 
 const NOTION_API_VERSION = "2025-09-03";
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
+      const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
       return jsonResponse({
         service: "mindclip-workflows",
         version: VERSION,
         status: "ok",
+        mode: telegramConfigured ? "notion+telegram" : "notion-only",
         endpoints: ["POST /webhooks/notion", "POST /webhooks/telegram"],
       });
     }
@@ -71,13 +76,34 @@ async function handleNotionWebhook(request, env) {
   }
 
   // 4. Optional: log to Workflow Queue DB if configured
+  let queued = false;
   if (env.NOTION_WORKFLOW_DB_ID) {
-    await createWorkflowQueueRow(env, page).catch((err) =>
-      console.error("Workflow DB insert failed:", err)
-    );
+    try {
+      await createWorkflowQueueRow(env, page);
+      queued = true;
+    } catch (err) {
+      console.error("Workflow DB insert failed:", err);
+    }
   }
 
-  // 5. Send proactive Telegram message with inline action buttons
+  // 5. Send proactive Telegram message if configured; otherwise run in Notion-only mode
+  const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
+  if (!telegramConfigured) {
+    await appendNotionComment(
+      env,
+      pageId,
+      `[MindClip Workflow] Captured in Notion-only mode${queued ? " and added to Workflow Queue" : ""}.`
+    ).catch((err) => console.error("Notion comment failed:", err));
+
+    return jsonResponse({
+      ok: true,
+      mode: "notion-only",
+      queued,
+      telegram_sent: false,
+      page_id: pageId,
+    });
+  }
+
   const preview = page.text.length > 1500 ? `${page.text.slice(0, 1500)}...` : page.text;
   const messageText = [
     `New MindClip note: ${page.title || "Untitled"}`,
@@ -99,10 +125,20 @@ async function handleNotionWebhook(request, env) {
     },
   });
 
-  return jsonResponse({ ok: true, notified: true, page_id: pageId });
+  return jsonResponse({
+    ok: true,
+    mode: "notion+telegram",
+    queued,
+    telegram_sent: true,
+    page_id: pageId,
+  });
 }
 
 async function handleTelegramWebhook(request, env) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return jsonResponse({ ok: false, error: "telegram_not_configured" }, 503);
+  }
+
   // Optional webhook secret check
   if (env.TELEGRAM_WEBHOOK_SECRET) {
     const header = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
@@ -155,7 +191,7 @@ async function handleTelegramWebhook(request, env) {
     const text = update.message.text.trim();
     await sendTelegramMessage(
       env,
-      `Received: "${text.slice(0, 300)}"\nSaved in MindClip Workflow v1.0 channel.`
+      `Received: "${text.slice(0, 300)}"\nSaved in MindClip Workflow v1.1 channel.`
     );
     return jsonResponse({ ok: true, message_received: true });
   }

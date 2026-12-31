@@ -1,48 +1,65 @@
 /**
- * mindclip-workflows v1.1.0
+ * mindclip-workflows v1.2.0
  *
- * Proactive agent workflow trigger & two-way messaging bridge.
+ * Proactive agent workflow trigger & multi-channel notification bridge.
  * Flow:
  *   MindClip dictation -> Notion page -> POST /webhooks/notion
  *   -> fetch page text from Notion API
  *   -> log to Workflow Queue DB (if NOTION_WORKFLOW_DB_ID is set)
- *   -> if Telegram secrets are configured: send proactive message with inline buttons
- *      (otherwise runs cleanly in Notion-only mode with a page comment).
- *   -> user taps button or replies -> POST /webhooks/telegram
- *   -> updates Notion (comment or Workflow Queue DB) & confirms in Telegram.
+ *   -> notify configured channels in parallel (zero-account ntfy.sh + optional Telegram)
+ *   -> if neither is configured: runs cleanly in Notion-only mode with a page comment.
+ *   -> action buttons (ntfy HTTP actions or Telegram inline buttons)
+ *      call POST /actions/:action/:pageId or POST /webhooks/telegram
+ *      to post a status comment back to Notion.
  */
 
 const NOTION_API_VERSION = "2025-09-03";
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/") {
-      const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
+      const channels = getConfiguredChannels(env);
       return jsonResponse({
         service: "mindclip-workflows",
         version: VERSION,
         status: "ok",
-        mode: telegramConfigured ? "notion+telegram" : "notion-only",
-        endpoints: ["POST /webhooks/notion", "POST /webhooks/telegram"],
+        mode: channels.length ? `notion+${channels.join("+")}` : "notion-only",
+        channels,
+        endpoints: [
+          "POST /webhooks/notion",
+          "POST /webhooks/telegram",
+          "POST /actions/:action/:pageId",
+        ],
       });
     }
 
     if (request.method === "POST" && url.pathname === "/webhooks/notion") {
-      return handleNotionWebhook(request, env);
+      return handleNotionWebhook(request, env, url.origin);
     }
 
     if (request.method === "POST" && url.pathname === "/webhooks/telegram") {
       return handleTelegramWebhook(request, env);
     }
 
+    if (request.method === "POST" && url.pathname.startsWith("/actions/")) {
+      return handleActionCallback(request, env, url.pathname);
+    }
+
     return new Response("Not Found", { status: 404 });
   },
 };
 
-async function handleNotionWebhook(request, env) {
+function getConfiguredChannels(env) {
+  const channels = [];
+  if (env.NTFY_TOPIC) channels.push("ntfy");
+  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) channels.push("telegram");
+  return channels;
+}
+
+async function handleNotionWebhook(request, env, origin) {
   let body;
   try {
     body = await request.json();
@@ -86,52 +103,89 @@ async function handleNotionWebhook(request, env) {
     }
   }
 
-  // 5. Send proactive Telegram message if configured; otherwise run in Notion-only mode
+  // 5. Notify configured channels (ntfy.sh and/or Telegram)
+  const ntfyConfigured = Boolean(env.NTFY_TOPIC);
   const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
-  if (!telegramConfigured) {
+  const preview = page.text.length > 1500 ? `${page.text.slice(0, 1500)}...` : page.text;
+  const results = { ntfy_sent: false, telegram_sent: false };
+
+  if (ntfyConfigured) {
+    results.ntfy_sent = await sendNtfyNotification(env, origin, page, preview).catch((err) => {
+      console.error("ntfy send failed:", err);
+      return false;
+    });
+  }
+
+  if (telegramConfigured) {
+    const messageText = [
+      `New MindClip note: ${page.title || "Untitled"}`,
+      "",
+      preview,
+      "",
+      "Tap an action below or reply directly to add context.",
+    ].join("\n");
+
+    await sendTelegramMessage(env, messageText, {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "Run Workflow", callback_data: `run:${pageId}` },
+            { text: "Ack / Done", callback_data: `ack:${pageId}` },
+          ],
+          [{ text: "Snooze", callback_data: `snooze:${pageId}` }],
+        ],
+      },
+    });
+    results.telegram_sent = true;
+  }
+
+  if (!ntfyConfigured && !telegramConfigured) {
     await appendNotionComment(
       env,
       pageId,
       `[MindClip Workflow] Captured in Notion-only mode${queued ? " and added to Workflow Queue" : ""}.`
     ).catch((err) => console.error("Notion comment failed:", err));
-
-    return jsonResponse({
-      ok: true,
-      mode: "notion-only",
-      queued,
-      telegram_sent: false,
-      page_id: pageId,
-    });
   }
 
-  const preview = page.text.length > 1500 ? `${page.text.slice(0, 1500)}...` : page.text;
-  const messageText = [
-    `New MindClip note: ${page.title || "Untitled"}`,
-    "",
-    preview,
-    "",
-    "Tap an action below or reply directly to add context.",
-  ].join("\n");
-
-  await sendTelegramMessage(env, messageText, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "Run Workflow", callback_data: `run:${pageId}` },
-          { text: "Ack / Done", callback_data: `ack:${pageId}` },
-        ],
-        [{ text: "Snooze", callback_data: `snooze:${pageId}` }],
-      ],
-    },
-  });
-
+  const channels = getConfiguredChannels(env);
   return jsonResponse({
     ok: true,
-    mode: "notion+telegram",
+    mode: channels.length ? `notion+${channels.join("+")}` : "notion-only",
     queued,
-    telegram_sent: true,
+    ...results,
     page_id: pageId,
   });
+}
+
+async function handleActionCallback(request, env, pathname) {
+  // Path format: /actions/<action>/<pageId>
+  const parts = pathname.split("/").filter(Boolean);
+  const action = parts[1];
+  const pageId = parts[2];
+
+  if (!action || !pageId) {
+    return jsonResponse({ ok: false, error: "invalid_action_path" }, 400);
+  }
+
+  if (env.ACTION_SECRET) {
+    const provided = request.headers.get("X-MindClip-Action-Secret") || new URL(request.url).searchParams.get("token");
+    if (provided !== env.ACTION_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+  }
+
+  const labels = {
+    run: "Queued for workflow execution",
+    ack: "Marked as acknowledged",
+    snooze: "Snoozed for later review",
+  };
+  const statusNote = labels[action] || `Action received: ${action}`;
+
+  await appendNotionComment(env, pageId, `[MindClip Workflow] ${statusNote} (via ntfy action)`).catch(
+    (err) => console.error("Notion comment failed:", err)
+  );
+
+  return jsonResponse({ ok: true, action, page_id: pageId, status: statusNote });
 }
 
 async function handleTelegramWebhook(request, env) {
@@ -139,7 +193,6 @@ async function handleTelegramWebhook(request, env) {
     return jsonResponse({ ok: false, error: "telegram_not_configured" }, 503);
   }
 
-  // Optional webhook secret check
   if (env.TELEGRAM_WEBHOOK_SECRET) {
     const header = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
     if (header !== env.TELEGRAM_WEBHOOK_SECRET) {
@@ -154,7 +207,6 @@ async function handleTelegramWebhook(request, env) {
     return new Response("Invalid JSON", { status: 400 });
   }
 
-  // Handle inline button taps
   if (update.callback_query) {
     const cb = update.callback_query;
     const chatId = String(cb.message?.chat?.id ?? "");
@@ -181,7 +233,6 @@ async function handleTelegramWebhook(request, env) {
     return jsonResponse({ ok: true, action, page_id: pageId });
   }
 
-  // Handle plain text replies
   if (update.message?.text) {
     const chatId = String(update.message.chat?.id ?? "");
     if (env.TELEGRAM_CHAT_ID && chatId !== String(env.TELEGRAM_CHAT_ID)) {
@@ -191,12 +242,42 @@ async function handleTelegramWebhook(request, env) {
     const text = update.message.text.trim();
     await sendTelegramMessage(
       env,
-      `Received: "${text.slice(0, 300)}"\nSaved in MindClip Workflow v1.1 channel.`
+      `Received: "${text.slice(0, 300)}"\nSaved in MindClip Workflow v1.2 channel.`
     );
     return jsonResponse({ ok: true, message_received: true });
   }
 
   return jsonResponse({ ok: true, ignored: "unhandled_update" });
+}
+
+async function sendNtfyNotification(env, origin, page, preview) {
+  const server = (env.NTFY_SERVER || "https://ntfy.sh").replace(/\/$/, "");
+  const tokenSuffix = env.ACTION_SECRET ? `?token=${encodeURIComponent(env.ACTION_SECRET)}` : "";
+  const actions = [
+    `http, Run Workflow, ${origin}/actions/run/${page.pageId}${tokenSuffix}, clear=true`,
+    `http, Ack / Done, ${origin}/actions/ack/${page.pageId}${tokenSuffix}, clear=true`,
+    `http, Snooze, ${origin}/actions/snooze/${page.pageId}${tokenSuffix}, clear=true`,
+  ].join("; ");
+
+  const headers = {
+    Title: `MindClip: ${page.title || "Untitled"}`,
+    Tags: "memo,robot",
+    Actions: actions,
+  };
+  if (env.NTFY_TOKEN) {
+    headers.Authorization = `Bearer ${env.NTFY_TOKEN}`;
+  }
+
+  const res = await fetch(`${server}/${encodeURIComponent(env.NTFY_TOPIC)}`, {
+    method: "POST",
+    headers,
+    body: preview,
+  });
+  if (!res.ok) {
+    console.error("ntfy send failed:", res.status, await res.text());
+    return false;
+  }
+  return true;
 }
 
 async function fetchNotionPageSummary(env, pageId) {

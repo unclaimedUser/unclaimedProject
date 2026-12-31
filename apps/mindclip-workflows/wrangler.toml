@@ -1,0 +1,17 @@
+name = "mindclip-workflows"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Optional: uncomment after adding your domain zone in Cloudflare
+# routes = [
+#   { pattern = "workflows.yourdomain.com", custom_domain = true }
+# ]
+
+# Required secrets (set via `wrangler secret put <NAME>` or Cloudflare Dashboard):
+# - NOTION_TOKEN
+# - TELEGRAM_BOT_TOKEN
+# - TELEGRAM_CHAT_ID
+#
+# Optional secrets:
+# - TELEGRAM_WEBHOOK_SECRET   (verified against X-Telegram-Bot-Api-Secret-Token)
+# - NOTION_WORKFLOW_DB_ID     (if set, creates/updates rows in Workflow Queue DB)
